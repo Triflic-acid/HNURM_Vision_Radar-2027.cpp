@@ -112,17 +112,18 @@ target_link_libraries(detect
 )
 
 # --- detect_dart_test 节点（仅接收 rosbag 压缩图像）---
-add_executable(detect_dart_test src/detect_dart_test.cpp)
-target_include_directories(detect_dart_test PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>)
-target_compile_features(detect_dart_test PUBLIC c_std_99 cxx_std_17)
-ament_target_dependencies(
-  detect_dart_test
-  "rclcpp"
-  "sensor_msgs"
-)
-target_link_libraries(detect_dart_test ${OpenCV_LIBS} yaml-cpp)
+#   已停用：src/detect_dart_test.cpp 暂移到 tmp/detect_dart_test.cpp，恢复时取消注释整段
+# add_executable(detect_dart_test src/detect_dart_test.cpp)
+# target_include_directories(detect_dart_test PUBLIC
+#   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+#   $<INSTALL_INTERFACE:include>)
+# target_compile_features(detect_dart_test PUBLIC c_std_99 cxx_std_17)
+# ament_target_dependencies(
+#   detect_dart_test
+#   "rclcpp"
+#   "sensor_msgs"
+# )
+# target_link_libraries(detect_dart_test ${OpenCV_LIBS} yaml-cpp)
 
 # --- lidar ---
 add_executable(lidar
@@ -195,17 +196,18 @@ ament_target_dependencies(
 target_link_libraries(display_panel ${OpenCV_LIBS} yaml-cpp)
 
 # --- sentry_decision 哨兵决策辅助 ---
-add_executable(sentry_decision src/sentry_decision.cpp)
-target_include_directories(sentry_decision PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>)
-target_compile_features(sentry_decision PUBLIC c_std_99 cxx_std_17)
-ament_target_dependencies(
-  sentry_decision
-  "rclcpp"
-  "detect_result"
-)
-target_link_libraries(sentry_decision yaml-cpp ${OpenCV_LIBS})
+#   已停用：src/sentry_decision.cpp 暂移到 tmp/sentry_decision.cpp，恢复时取消注释整段
+# add_executable(sentry_decision src/sentry_decision.cpp)
+# target_include_directories(sentry_decision PUBLIC
+#   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+#   $<INSTALL_INTERFACE:include>)
+# target_compile_features(sentry_decision PUBLIC c_std_99 cxx_std_17)
+# ament_target_dependencies(
+#   sentry_decision
+#   "rclcpp"
+#   "detect_result"
+# )
+# target_link_libraries(sentry_decision yaml-cpp ${OpenCV_LIBS})
 
 
 # --- judge_messager 裁判系统通信 ---
@@ -223,19 +225,20 @@ target_link_libraries(judge_messager yaml-cpp)
 
 # --------------- 安装 ---------------
 # --- ai_decision 哨兵模型接入 ---
-add_executable(ai_decision src/ai_decision.cpp)
-target_include_directories(ai_decision PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>
-  ${TENSORRT_INCLUDE_DIR})
-target_compile_features(ai_decision PUBLIC c_std_99 cxx_std_17)
-ament_target_dependencies(
-  ai_decision
-  "rclcpp"
-  "detect_result"
-)
-target_link_libraries(ai_decision yaml-cpp CUDA::cudart ${TENSORRT_LIB} ${TENSORRT_PLUGIN_LIB})
-install(TARGETS  lidar hik_camera_node detect detect_dart_test radar display_panel sentry_decision judge_messager ai_decision
+#   已停用：src/ai_decision.cpp 暂移到 tmp/ai_decision.cpp，恢复时取消注释整段
+# add_executable(ai_decision src/ai_decision.cpp)
+# target_include_directories(ai_decision PUBLIC
+#   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+#   $<INSTALL_INTERFACE:include>
+#   ${TENSORRT_INCLUDE_DIR})
+# target_compile_features(ai_decision PUBLIC c_std_99 cxx_std_17)
+# ament_target_dependencies(
+#   ai_decision
+#   "rclcpp"
+#   "detect_result"
+# )
+# target_link_libraries(ai_decision yaml-cpp CUDA::cudart ${TENSORRT_LIB} ${TENSORRT_PLUGIN_LIB})
+install(TARGETS  lidar hik_camera_node detect radar display_panel judge_messager
   DESTINATION lib/${PROJECT_NAME})
 
 # 安装模型和配置等资源
