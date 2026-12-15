@@ -8,4 +8,5 @@
 #   Robots   → 图像域信息（检测框像素坐标、追踪 ID、分类标签），用于可视化
 #   Locations → 赛场域信息（透视变换后的赛场坐标），用于定位和裁判系统通信
 
+std_msgs/Header header         # 本帧图像时间戳（用于 radar 与点云时间对齐）
 DetectResult[] detect_results  # DetectResult 数组，每个元素代表一个检测到的目标

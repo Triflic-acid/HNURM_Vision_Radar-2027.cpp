@@ -12,6 +12,7 @@ find_package(ament_cmake REQUIRED)
 # find_package(<dependency> REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(builtin_interfaces REQUIRED)
+find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DetectResult.msg"
@@ -20,7 +21,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Locations.msg"
   "msg/EkfDiagnostics.msg"
   "msg/EkfDiagnosticsArray.msg"
-  DEPENDENCIES builtin_interfaces
+  DEPENDENCIES builtin_interfaces std_msgs
 )
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
