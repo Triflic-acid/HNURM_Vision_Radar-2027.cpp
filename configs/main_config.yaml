@@ -81,7 +81,10 @@ lidar:
   max_distance: 40 # 去除距离在这个范围以外的接收点云
   lidar_topic_name: "/livox/lidar" # 点云发布话题名字
   background_map_path: "source/pointclouds/background/background.pcd" # 背景点云地图路径（相对项目根目录）
-  background_threshold: 0.2 # 背景减除阈值（米）
+  background_threshold: 0.26 # 背景减除阈值（米）
+  # GPU 聚类（邻域表 + 原 BFS），输出 map 系簇质心到 lidar_clusters
+  cluster_eps: 0.25          # 邻域半径(m)，对齐 T-DT cluster.cpp (0.25/5)
+  cluster_min_samples: 5     # 核心点所需邻居数（含自身），对齐 T-DT cluster.cpp
   voxel_size: 0.1 # 背景地图降采样体素大小（米）
   publish_projected: true # 是否发布背景减除后的点云到 target_pointcloud
 

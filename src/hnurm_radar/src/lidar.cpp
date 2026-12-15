@@ -6,22 +6,26 @@
 #include <tf2_eigen/tf2_eigen.hpp>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
-#include <pcl/kdtree/kdtree_flann.h>
+#include <pcl/point_cloud.h>
 #include <pcl/io/pcd_io.h>
 #include <pcl/filters/voxel_grid.h>
-#include <pcl/common/transforms.h> 
 #include <pcl_conversions/pcl_conversions.h>
 #include <yaml-cpp/yaml.h>
 #include <Eigen/Geometry>
+
+#include <chrono>
+#include <cstring>
+#include <cmath>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
-#include <chrono>
-#include <cmath>
+#include <utility>
 #include <vector>
-#include <algorithm>
 
-class PcdQueue{
+#include "hnurm_radar/lidar_gpu.hpp"
+
+class PcdQueue {
 
     private:
         mutable std::mutex mtx_;
@@ -34,10 +38,10 @@ class PcdQueue{
         }
     public:
         explicit PcdQueue(size_t max_size=10):max_size_(max_size){}
-        void add(const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud)
+        void add(pcl::PointCloud<pcl::PointXYZ> cloud)
         {
             std::lock_guard<std::mutex>lock(mtx_);
-            queue_.push_back(*cloud);
+            queue_.push_back(std::move(cloud));
             if(queue_.size()>max_size_)queue_.pop_front();
             rebuild();
         }
@@ -63,7 +67,6 @@ class DynamicCloudNode : public rclcpp::Node {
     std::thread pub_thread_;
     //
     pcl::PointCloud<pcl::PointXYZ>::Ptr map_cloud_;
-    pcl::KdTreeFLANN<pcl::PointXYZ>kdtree_;
     //
     PcdQueue pcd_queue_;
     std::deque<pcl::PointCloud<pcl::PointXYZ>> accumulated_clouds_;
@@ -73,6 +76,16 @@ class DynamicCloudNode : public rclcpp::Node {
     double min_distance_, max_distance_;
     int accumulate_time_;
     double background_threshold_;
+    //
+    lidar_gpu::Pipeline gpu_;
+    lidar_gpu::FrameResult gpu_res_;
+    std::vector<float> in_xyz_;
+    //
+    double cluster_eps_ = 0.15;
+    int    cluster_min_samples_ = 7;
+    std::vector<float> cluster_xyz_;            // 累积动态点的交错 xyz
+    std::vector<int>   nbr_offsets_, nbr_csr_;  // GPU 邻域表
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_clusters_;
 
     //fun
     void loadMap(const std::string& path,float leaf_size){
@@ -87,16 +100,89 @@ class DynamicCloudNode : public rclcpp::Node {
         pcl::PointCloud<pcl::PointXYZ>::Ptr filtered(new pcl::PointCloud<pcl::PointXYZ>());
         vg.filter(*filtered);
         map_cloud_=filtered;
-        kdtree_.setInputCloud(map_cloud_);
-    
-    }   
+    }
 
-    pcl::PointCloud<pcl::PointXYZ>::Ptr extractXYZ(const sensor_msgs::msg::PointCloud2::SharedPtr&msg){
-        pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>());
-        pcl::fromROSMsg(*msg,*cloud);
+    // 把 regionQuery 换成 CSR 查表。
+    static void clusterOnCsr(const std::vector<float>& xyz,
+                             const std::vector<int>& offsets,
+                             const std::vector<int>& csr,
+                             int min_samples,
+                             std::vector<float>& centers,
+                             std::vector<int>& sizes) {
+        centers.clear();
+        sizes.clear();
+        const int n = static_cast<int>(xyz.size() / 3);
+        if (n == 0) return;
+
+        auto regionQuery = [&](int idx) {
+            return std::vector<int>(csr.begin() + offsets[idx], csr.begin() + offsets[idx + 1]);
+        };
+
+        std::vector<int> labels(n, -1);
+        int cid = 0;
+        for (int i = 0; i < n; ++i) {
+            if (labels[i] != -1) continue;
+            auto nb = regionQuery(i);
+            if ((int)nb.size() < min_samples) { labels[i] = -2; continue; }
+            labels[i] = cid;
+            std::vector<int> seed(nb.begin(), nb.end());
+            for (size_t j = 0; j < seed.size(); ++j) {
+                int q = seed[j];
+                if (labels[q] == -2) labels[q] = cid;
+                if (labels[q] != -1) continue;
+                labels[q] = cid;
+                auto qn = regionQuery(q);
+                if ((int)qn.size() >= min_samples)
+                    for (int nb2 : qn) if (labels[nb2] == -1 || labels[nb2] == -2) seed.push_back(nb2);
+            }
+            cid++;
+        }
+
+        // 3D 均值质心（radar.cpp:479-481 原样），簇顺序 = 簇号顺序
+        std::vector<float> sum(3 * static_cast<size_t>(cid), 0.0f);
+        std::vector<int>   cnt(static_cast<size_t>(cid), 0);
+        for (int i = 0; i < n; ++i) {
+            if (labels[i] < 0) continue;
+            sum[3 * labels[i] + 0] += xyz[3 * i + 0];
+            sum[3 * labels[i] + 1] += xyz[3 * i + 1];
+            sum[3 * labels[i] + 2] += xyz[3 * i + 2];
+            cnt[labels[i]]++;
+        }
+        for (int c = 0; c < cid; ++c) {
+            if (cnt[c] == 0) continue;
+            const float inv = 1.0f / static_cast<float>(cnt[c]);
+            centers.push_back(sum[3 * c + 0] * inv);
+            centers.push_back(sum[3 * c + 1] * inv);
+            centers.push_back(sum[3 * c + 2] * inv);
+            sizes.push_back(cnt[c]);
+        }
+    }
+
+    // 交错 xyz → PCL 点云
+    static pcl::PointCloud<pcl::PointXYZ> toPclCloud(const std::vector<float>& xyz) {
+        pcl::PointCloud<pcl::PointXYZ> cloud;
+        const size_t count = xyz.size() / 3;
+        cloud.points.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            cloud.points[i].x = xyz[3 * i + 0];
+            cloud.points[i].y = xyz[3 * i + 1];
+            cloud.points[i].z = xyz[3 * i + 2];
+        }
+        cloud.width  = static_cast<uint32_t>(count);
+        cloud.height = 1;
+        cloud.is_dense = true;
         return cloud;
     }
-    sensor_msgs::msg::PointCloud2::SharedPtr packCloud(const pcl::PointCloud<pcl::PointXYZ>&cloud,const std::string& frame_id)
+
+    // Eigen 4x4（列主序）→ 3x4 行主序
+    static void toRowMajor34(const Eigen::Matrix4f& M, float out[12]) {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c)
+                out[r * 4 + c] = M(r, c);
+    }
+
+    template <typename PointT>
+    sensor_msgs::msg::PointCloud2::SharedPtr packCloud(const pcl::PointCloud<PointT>&cloud,const std::string& frame_id)
     {
         auto msg = std ::make_shared<sensor_msgs::msg::PointCloud2>();
         pcl::toROSMsg(cloud,*msg);
@@ -105,7 +191,8 @@ class DynamicCloudNode : public rclcpp::Node {
         return msg;
     }
     void publishRawLoop(){
-        rclcpp::Rate rate(100);
+        // 10Hz：与点云输入同频。lidar_pcds 的消费者只有 registration
+        rclcpp::Rate rate(10);
         while(rclcpp::ok()){
             auto all_pc = pcd_queue_.getAll();
             if(!all_pc.empty()){
@@ -114,127 +201,82 @@ class DynamicCloudNode : public rclcpp::Node {
             rate.sleep();
         }
     }
-    // 飞镖区域（蓝方堡垒右上角引导灯附近）
-    static bool isDartRegion(float x, float y, float z) {
-        return (x > 28.0f - 0.5889f - 0.1885f && x < 28.0f - 0.5889f) &&
-               (y > 3.925f && y < 4.525f) &&
-               (z > 2.4722f - 0.859f + 0.1f && z < 2.4722f);
-    }
 
-    // ---- 蓝方无人机区域（低Y侧，停机坪上方） ----
-    static bool isFlyBlue(float x, float y, float z) {
-        return (x > 13.5f && x < 27.0f) &&
-               (y > 0.5f && y < 4.5f) &&
-               (z > 1.7f && z < 3.5f);
-    }
-
-    // ---- 红方无人机区域（高Y侧，停机坪上方） ----
-    static bool isFlyRed(float x, float y, float z) {
-        return (x > 2.0f && x < 14.5f) &&
-               (y > 10.5f && y < 14.3f) &&
-               (z > 1.7f && z < 3.5f);
-    }
-    //
-    pcl::PointCloud<pcl::PointXYZ> extractDynamic(const pcl::PointCloud<pcl::PointXYZ>&cloud,double threshold)
-    {
-        pcl::PointCloud<pcl::PointXYZ> dynamic_pts;
-        for(const auto&pt:cloud.points){
-            std::vector<int>idx(1);
-            std::vector<float>dist(1);
-            if(kdtree_.nearestKSearch(pt,1,idx,dist)>0){
-                if(std::sqrt(dist[0])>threshold){
-                    dynamic_pts.push_back(pt);
-                }
-            }
-        }
-        return dynamic_pts;
-    }
-    //
-    void detectAndLog(const pcl::PointCloud<pcl::PointXYZ>&other_points){
-        if(other_points.empty()) return;
-        int dart_cnt=0, fly_blue_cnt = 0, fly_red_cnt = 0;
-        for (const auto& pt : other_points.points) {
-            if (isDartRegion(pt.x, pt.y, pt.z)) dart_cnt++;
-            if (isFlyBlue(pt.x, pt.y, pt.z))  fly_blue_cnt++;
-            if (isFlyRed(pt.x, pt.y, pt.z))   fly_red_cnt++;
-        }
-
-        if (dart_cnt > 5)   RCLCPP_WARN(this->get_logger(), "发现飞镖！点数: %d", dart_cnt);
+    // 无人机区/飞镖区计数由 GPU kernel 统计（原实现是遍历 map 系点云） 已经没用了呢
+    void detectAndLog(int dart_cnt, int fly_blue_cnt, int fly_red_cnt){
+        if (dart_cnt > 5)     RCLCPP_WARN(this->get_logger(), "发现飞镖！点数: %d", dart_cnt);
         if (fly_blue_cnt > 40) RCLCPP_WARN(this->get_logger(), "蓝方无人机区域检测到目标！点数: %d", fly_blue_cnt);
         if (fly_red_cnt  > 40) RCLCPP_WARN(this->get_logger(), "红方无人机区域检测到目标！点数: %d", fly_red_cnt);
     }
-    
+
     void callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg){
         auto t_start=std::chrono::steady_clock::now();
 
-        pcl::PointCloud<pcl::PointXYZ>::Ptr points_lidar=extractXYZ(msg);
-        pcl::PointCloud<pcl::PointXYZ>::Ptr filtered(new pcl :: PointCloud<pcl::PointXYZ>());
-        for (const auto&pt : points_lidar->points){
-            double dist = std::sqrt (pt.x*pt.x+pt.y*pt.y+pt.z*pt.z);
-            if(dist>min_distance_ && dist<max_distance_)
-                filtered->push_back(pt);
-        }
-        if(!filtered->empty()){
-            pcd_queue_.add(filtered);
-        }
+        // ---- 1) TF（分区判定与背景减除都在 map 系）----
+        // 注意：TF 拿不到时不能直接丢弃本帧 —— registration 依赖 lidar_pcds 才能算出
+        // map→livox，若这里不喂点云就会形成启动死锁。因此降级为"只做距离过滤"。
+        bool tf_ok = false;
         geometry_msgs::msg::TransformStamped transform;
         try{
             transform=tf_buffer_->lookupTransform(map_frame_,msg->header.frame_id,tf2::TimePointZero,tf2::durationFromSec(0.1));
-
+            tf_ok = true;
         }catch(const tf2::TransformException&ex)
         {
-            RCLCPP_WARN(this->get_logger(),"TF error：%s",ex.what());
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                 "TF error（仅发布原始点云，无法做分区/背景减除）：%s",ex.what());
+        }
+
+        float T_l2m[12], T_m2l[12];
+        if (tf_ok) {
+            const Eigen::Affine3d T_lidar2map_d = tf2::transformToEigen(transform);
+            const Eigen::Affine3d T_map2lidar_d = T_lidar2map_d.inverse();
+            toRowMajor34(T_lidar2map_d.cast<float>().matrix(), T_l2m);
+            toRowMajor34(T_map2lidar_d.cast<float>().matrix(), T_m2l);
+        } else {
+            static const float kIdentity34[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
+            std::memcpy(T_l2m, kIdentity34, sizeof(T_l2m));
+            std::memcpy(T_m2l, kIdentity34, sizeof(T_m2l));
+        }
+
+        // ---- 2) ROS 点云 → 交错 float（纯解码，无几何计算）----
+        const size_t n = static_cast<size_t>(msg->width) * static_cast<size_t>(msg->height);
+        in_xyz_.clear();
+        in_xyz_.reserve(n * 3);
+        sensor_msgs::PointCloud2ConstIterator<float> it_x(*msg, "x");
+        sensor_msgs::PointCloud2ConstIterator<float> it_y(*msg, "y");
+        sensor_msgs::PointCloud2ConstIterator<float> it_z(*msg, "z");
+        for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z) {
+            in_xyz_.push_back(*it_x);
+            in_xyz_.push_back(*it_y);
+            in_xyz_.push_back(*it_z);
+        }
+
+        // ---- 3) 一次 kernel：距离过滤 + TF + 分区 + 背景减除 ----
+        // full=false 时只产出 filtered，保证 lidar_pcds 在启动阶段照常发布
+        const bool full = tf_ok && gpu_.ready();
+        if(!gpu_.process(in_xyz_.data(), n, T_l2m, T_m2l,
+                         static_cast<float>(min_distance_), static_cast<float>(max_distance_),
+                         gpu_res_, !full)){
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                 "lidar GPU 处理失败: %s", gpu_.lastError());
             return;
         }
 
-        Eigen::Affine3d T_lidar2map = tf2::transformToEigen(transform);
-        Eigen::Affine3d T_map2lidar = T_lidar2map.inverse();
-        Eigen::Affine3f T_lidar2map_f= T_lidar2map.cast<float>();
-        Eigen::Affine3f T_map2lidar_f= T_map2lidar.cast<float>();
-        pcl::PointCloud<pcl::PointXYZ> points_map;
-        // 防止 filtered 为空时调用 transform 导致崩溃
-        if (!filtered->empty()) {
-            pcl::transformPointCloud(*filtered,points_map,T_lidar2map_f);
+        if (!gpu_res_.filtered.empty()) {
+            pcd_queue_.add(toPclCloud(gpu_res_.filtered));
         }
-        
-        pcl::PointCloud<pcl::PointXYZ> filtered_main, other;
-        for (const auto& pt : points_map.points) {
-            bool main_cond = (pt.x < 3) || (pt.x > 28) || (pt.y < 0) || (pt.y > 15) ||
-                             (pt.z < 0) || (pt.z > 1.4) ||
-                             ((pt.y > 0) && (pt.y < 5) && (pt.x > 25)) ||
-                             ((21.5 - 2.9/sqrt(2)) < (pt.x + pt.y) && (pt.x + pt.y) < (21.5 + 2.9/sqrt(2)) &&
-                              (-6.5 - 0.9/sqrt(2)) < (pt.y - pt.x) && (pt.y - pt.x) < (-6.5 + 0.9/sqrt(2)));
+        if (!full) return;   // 无 TF / 无背景网格：本帧到此为止
 
-            bool other_flag = isDartRegion(pt.x, pt.y, pt.z) ||
-                              isFlyBlue(pt.x, pt.y, pt.z) ||
-                              isFlyRed(pt.x, pt.y, pt.z);
-
-            if (main_cond) {
-                if (other_flag) other.push_back(pt);
-                continue;
-            }
-            filtered_main.push_back(pt);
-        }
-
-
-        pcl::PointCloud<pcl::PointXYZ> dynamic_map=extractDynamic(filtered_main,background_threshold_);
-        pcl::PointCloud<pcl::PointXYZ> dynamic_lidar,other_lidar;
-        // 关键修复：变换前检查点云是否为空，避免 width=0 导致 PCL 内部除零
-        if (!dynamic_map.empty()) {
-            pcl::transformPointCloud(dynamic_map,dynamic_lidar,T_map2lidar_f);
-        }
-        if (!other.empty()) {
-            pcl::transformPointCloud(other,other_lidar,T_map2lidar_f);
-        }
+        // ---- 4) 3 帧累积（与原实现一致）----
         {
             std::lock_guard<std::mutex>lock(accum_mutex_);
-            if (!dynamic_lidar.empty()) {
-                accumulated_clouds_.push_back(dynamic_lidar);
+            if (!gpu_res_.dynamic.empty()) {
+                accumulated_clouds_.push_back(toPclCloud(gpu_res_.dynamic));
                 if (accumulated_clouds_.size() > static_cast<size_t>(accumulate_time_))
                     accumulated_clouds_.pop_front();
             }
-            if (!other_lidar.empty()) {
-                other_accumulated_clouds_.push_back(other_lidar);
+            if (!gpu_res_.other.empty()) {
+                other_accumulated_clouds_.push_back(toPclCloud(gpu_res_.other));
                 if (other_accumulated_clouds_.size() > static_cast<size_t>(accumulate_time_))
                     other_accumulated_clouds_.pop_front();
             }
@@ -249,7 +291,46 @@ class DynamicCloudNode : public rclcpp::Node {
         if (!acc_dynamic.empty()) pub_targets_->publish(*packCloud(acc_dynamic, lidar_frame_));
         if (!acc_other.empty())   pub_other_->publish(*packCloud(acc_other, lidar_frame_));
 
-        detectAndLog(other);
+        // ---- 5) 聚类：GPU 建邻域表 + 原实现 BFS（逐位等价），质心转 map 系发布 ----
+        //有点小问题 后面在优化
+        if (!acc_dynamic.empty()) {
+            cluster_xyz_.resize(acc_dynamic.size() * 3);
+            for (size_t i = 0; i < acc_dynamic.size(); ++i) {
+                cluster_xyz_[3 * i + 0] = acc_dynamic[i].x;
+                cluster_xyz_[3 * i + 1] = acc_dynamic[i].y;
+                cluster_xyz_[3 * i + 2] = acc_dynamic[i].z;
+            }
+
+            if (!gpu_.buildNeighbors(cluster_xyz_.data(), acc_dynamic.size(),
+                                     static_cast<float>(cluster_eps_), nbr_offsets_, nbr_csr_)) {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                     "邻域表构建失败: %s", gpu_.lastError());
+            } else {
+                std::vector<float> centers;
+                std::vector<int>   sizes;
+                clusterOnCsr(cluster_xyz_, nbr_offsets_, nbr_csr_, cluster_min_samples_, centers, sizes);
+
+                pcl::PointCloud<pcl::PointXYZI> clusters_out;
+                clusters_out.reserve(sizes.size());
+                for (size_t k = 0; k < sizes.size(); ++k) {
+                    const float lx = centers[3 * k + 0];
+                    const float ly = centers[3 * k + 1];
+                    const float lz = centers[3 * k + 2];
+                    pcl::PointXYZI pt;
+                    pt.x = T_l2m[0] * lx + T_l2m[1] * ly + T_l2m[2]  * lz + T_l2m[3];
+                    pt.y = T_l2m[4] * lx + T_l2m[5] * ly + T_l2m[6]  * lz + T_l2m[7];
+                    pt.z = T_l2m[8] * lx + T_l2m[9] * ly + T_l2m[10] * lz + T_l2m[11];
+                    pt.intensity = static_cast<float>(sizes[k]);   // 簇点数
+                    clusters_out.push_back(pt);
+                }
+                // 用源点云时间戳，而不是处理/发布时间，供 radar 与视觉帧时间对齐
+                auto clusters_msg = packCloud(clusters_out, map_frame_);
+                clusters_msg->header.stamp = msg->header.stamp;
+                pub_clusters_->publish(*clusters_msg);
+            }
+        }
+
+        detectAndLog(gpu_res_.dart_points, gpu_res_.fly_blue_points, gpu_res_.fly_red_points);
 
         if (pub_bg_debug_->get_subscription_count() > 0) {
             pub_bg_debug_->publish(*packCloud(*map_cloud_, map_frame_));
@@ -258,7 +339,7 @@ class DynamicCloudNode : public rclcpp::Node {
         auto t_end = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double, std::milli>(t_end - t_start).count();
         RCLCPP_DEBUG(this->get_logger(), "Callback time: %.2f ms", dt);
-        
+
     }
     public:
     //
@@ -270,6 +351,8 @@ class DynamicCloudNode : public rclcpp::Node {
         min_distance_=lidar_cfg["min_distance"].as<double>();
         max_distance_=lidar_cfg["max_distance"].as<double>();
         lidar_topic_name_=lidar_cfg["lidar_topic_name"].as<std::string>();
+        cluster_eps_         = lidar_cfg["cluster_eps"].as<double>(0.15);
+        cluster_min_samples_ = lidar_cfg["cluster_min_samples"].as<int>(7);
         auto camera_cfg=cfg["camera"];
         std::string camera_mode=camera_cfg["mode"].as<std::string>();
         if (camera_mode == "rosbag") {
@@ -280,10 +363,30 @@ class DynamicCloudNode : public rclcpp::Node {
             map_frame_   = "map";
         }
         accumulate_time_     = 3;
-        background_threshold_ = 0.20;
+        background_threshold_ = lidar_cfg["background_threshold"].as<double>(0.20);
         std::string map_path = "/home/syh/rm_lidar_2027/HNURM-radar-2026/data/pointclouds/background/RM2025.pcd";
         loadMap(map_path, 0.1f);
         RCLCPP_INFO(this->get_logger(), "Static map loaded: %zu points", map_cloud_->size());
+
+        // ---- GPU 背景网格：加载地图后一次性构建 ----
+        if (!map_cloud_->empty()) {
+            std::vector<float> map_xyz(map_cloud_->size() * 3);
+            for (size_t i = 0; i < map_cloud_->size(); ++i) {
+                map_xyz[3 * i + 0] = (*map_cloud_)[i].x;
+                map_xyz[3 * i + 1] = (*map_cloud_)[i].y;
+                map_xyz[3 * i + 2] = (*map_cloud_)[i].z;
+            }
+            if (gpu_.buildBackgroundGrid(map_xyz.data(), map_cloud_->size(),
+                                         static_cast<float>(background_threshold_))) {
+                RCLCPP_INFO(this->get_logger(), "GPU 背景网格就绪: %zu 点, cell=%.3fm",
+                            map_cloud_->size(), background_threshold_);
+            } else {
+                RCLCPP_ERROR(this->get_logger(), "GPU 背景网格构建失败: %s（点云将不会被处理）",
+                             gpu_.lastError());
+            }
+        } else {
+            RCLCPP_ERROR(this->get_logger(), "静态地图为空，跳过 GPU 背景网格构建");
+        }
 
         tf_buffer_   = std::make_shared<tf2_ros::Buffer>(this->get_clock());
         tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
@@ -291,14 +394,21 @@ class DynamicCloudNode : public rclcpp::Node {
          rclcpp::QoS qos(10);
         qos.reliable();
 
+        // 给显示用的话题单独用 best effort：
+        // rviz / web_ui 渲染慢，reliable 会让 publish() 在本节点单线程 executor 里阻塞，
+        // 进而拖住点云回调、丢掉输入帧。功能链路（registration / radar）仍用 reliable。
+        rclcpp::QoS disp_qos(5);
+        disp_qos.best_effort();
+
         sub_lidar_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
             lidar_topic_name_, qos,
             std::bind(&DynamicCloudNode::callback, this, std::placeholders::_1));
 
         pub_pcds_    = this->create_publisher<sensor_msgs::msg::PointCloud2>("lidar_pcds", qos);
-        pub_targets_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("target_pointcloud", qos);
+        pub_targets_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("target_pointcloud", disp_qos);
         pub_other_   = this->create_publisher<sensor_msgs::msg::PointCloud2>("livox/lidar_other", qos);
-        pub_bg_debug_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("background_map_debug", qos);
+        pub_clusters_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("lidar_clusters", qos);
+        pub_bg_debug_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("background_map_debug", disp_qos);
 
         pub_thread_ = std::thread(&DynamicCloudNode::publishRawLoop, this);
     }
@@ -308,7 +418,7 @@ class DynamicCloudNode : public rclcpp::Node {
 };
 
 
-int main(int argc,char**argv){  
+int main(int argc,char**argv){
     rclcpp::init(argc,argv);
     auto node = std::make_shared<DynamicCloudNode>();
     rclcpp::spin(node);

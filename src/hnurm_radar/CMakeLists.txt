@@ -125,11 +125,15 @@ ament_target_dependencies(
 target_link_libraries(detect_dart_test ${OpenCV_LIBS} yaml-cpp)
 
 # --- lidar ---
-add_executable(lidar src/lidar.cpp)
+add_executable(lidar
+  src/lidar.cpp
+  src/lidar_gpu.cu
+)
 target_include_directories(lidar PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_compile_features(lidar PUBLIC c_std_99 cxx_std_17)
+set_target_properties(lidar PROPERTIES CUDA_ARCHITECTURES "120")
 ament_target_dependencies(
   lidar
   "rclcpp"
@@ -138,7 +142,7 @@ ament_target_dependencies(
   "tf2_ros"
   "tf2_eigen"
 )
-target_link_libraries(lidar ${PCL_LIBRARIES} yaml-cpp Eigen3::Eigen)
+target_link_libraries(lidar ${PCL_LIBRARIES} yaml-cpp Eigen3::Eigen CUDA::cudart)
 
 # --- radar 融合定位节点 ---
 add_executable(radar
