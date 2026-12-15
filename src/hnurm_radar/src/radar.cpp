@@ -16,6 +16,7 @@
 #include <pcl_conversions/pcl_conversions.h>
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <algorithm>
 #include <deque>
 #include <chrono>
 #include <cmath>
@@ -79,7 +80,12 @@ struct KalmanFilterPlus {
     std::chrono::steady_clock::time_point timer;
     float            delete_time = 2.0;       // T-DT: 超时阈值
     pcl::PointXY     predict_point;
-    std::deque<std::pair<double, pcl::PointXY>> history;      // T-DT: 雷达点时间序列
+    struct HistoryPoint {
+        double stamp;  // 雷达消息时间戳（秒）
+        double recv;   // radar 收到该帧的本地时间（秒），用于图像时间戳缺失时回退
+        pcl::PointXY pt;
+    };
+    std::deque<HistoryPoint> history;      // T-DT: 雷达点时间序列
     std::deque<std::pair<int,int>> detect_history;             // T-DT: (color, number)
     static constexpr int MAX_HISTORY = 20;
     float  detect_r = 1;
@@ -90,12 +96,12 @@ struct KalmanFilterPlus {
     bool   has_updated = false;
     int    hits = 1;
 
-    static double now_sec() {
+    static double recv_sec() {
         return std::chrono::duration<double>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
-    KalmanFilterPlus(const pcl::PointXY& input, float)
+    KalmanFilterPlus(const pcl::PointXY& input, double stamp)
         : last_time(0), delete_time(2.0f), detect_r(1.0f), car_max_speed(2.5f)
         , dt_(0.1f), sigma_q_x(50.0f), sigma_q_y(50.0f), sigma_r_x(0.1f), sigma_r_y(0.1f)
     {
@@ -108,37 +114,58 @@ struct KalmanFilterPlus {
         state.at<float>(2) = input.y;
         state.at<float>(3) = 0.0f;
         KF.statePost = state;
-        KF.transitionMatrix = (cv::Mat_<float>(4,4) <<
-            1, dt_, 0, 0,
-            0, 1, 0, 0,
-            0, 0, 1, dt_,
-            0, 0, 0, 1);
         KF.measurementMatrix = (cv::Mat_<float>(2,4) <<
             1, 0, 0, 0,
             0, 0, 1, 0);
-        KF.processNoiseCov = (cv::Mat_<float>(4,4) <<
-            sigma_q_x * dt_*dt_*dt_ / 3, sigma_q_x * dt_*dt_ / 2, 0, 0,
-            sigma_q_x * dt_*dt_ / 2, sigma_q_x * dt_, 0, 0,
-            0, 0, sigma_q_y * dt_*dt_*dt_ / 3, sigma_q_y * dt_*dt_ / 2,
-            0, 0, sigma_q_y * dt_*dt_ / 2, sigma_q_y * dt_);
+        rebuildMatrices(dt_);          // F / Q 由 dt 生成
         KF.measurementNoiseCov = (cv::Mat_<float>(2,2) << sigma_r_x, 0, 0, sigma_r_y);
         cv::setIdentity(KF.errorCovPost, cv::Scalar::all(1));
+        // 新 KF 在构造后、下一次 predict 前可能被同一帧的另一个簇再次 correct；
+        // correct() 使用的是 statePre/errorCovPre，必须先把初始先验设为有效值。
+        KF.statePre = KF.statePost;
+        KF.errorCovPre = KF.errorCovPost;
         has_updated = true;
-        history.push_back({now_sec(), input});  // T-DT: 构造函数初始化 history
+        history.push_back({stamp, recv_sec(), input});  // T-DT: 使用雷达消息时间戳初始化 history
     }
 
-    float get_time() {
-        auto d = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - timer);
-        return d.count() / 1000.0;
+    // 距上次 predict 的真实秒数（double，不做毫秒取整）
+    double get_time() const {
+        return std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - timer).count();
+    }
+
+    // 按真实 dt 重建状态转移矩阵 F 与过程噪声协方差 Q。
+    // 原来这两个矩阵在构造时按 dt=0.1 固化，predict 却按真实时间推进，
+    // 导致预测位移系统性偏差 v*(dt_真实-dt_固化)。
+    //
+    void rebuildMatrices(float dt) {
+        KF.transitionMatrix = (cv::Mat_<float>(4,4) <<
+            1, dt, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, dt,
+            0, 0, 0, 1);
+        KF.processNoiseCov = (cv::Mat_<float>(4,4) <<
+            sigma_q_x * dt*dt*dt / 3.0f, sigma_q_x * dt*dt / 2.0f, 0, 0,
+            sigma_q_x * dt*dt / 2.0f,    sigma_q_x * dt,            0, 0,
+            0, 0, sigma_q_y * dt*dt*dt / 3.0f, sigma_q_y * dt*dt / 2.0f,
+            0, 0, sigma_q_y * dt*dt / 2.0f,    sigma_q_y * dt);
     }
 
     // T-DT: predict
     void update_predict_point() {
-        dt_ = get_time();
-        timer = std::chrono::steady_clock::now();
+        const auto now_tp = std::chrono::steady_clock::now();
+        double dt_real = std::chrono::duration<double>(now_tp - timer).count();
+        timer = now_tp;
+
+        // 钳制：新建轨迹的首帧间隔、或点云卡顿都会给出异常 dt
+        if (!(dt_real > 0.0)) dt_real = static_cast<double>(dt_);
+        const double dt_raw = dt_real;
+        dt_real = std::clamp(dt_real, 0.02, 0.5);
+        dt_ = static_cast<float>(dt_real);
+
+        rebuildMatrices(dt_);          // ← 关键：F / Q 每帧按真实 dt 重建
         auto result = KF.predict();
-        last_time += dt_;
+        last_time += static_cast<float>(dt_raw);  // T-DT: 超时按真实 dt 累加
         predict_point.x = result.at<float>(0);
         predict_point.y = result.at<float>(2);
     }
@@ -146,12 +173,12 @@ struct KalmanFilterPlus {
     bool match(const pcl::PointXY& input) {
         float dx = predict_point.x - input.x;
         float dy = predict_point.y - input.y;
-        float eff_dt = std::min(dt_, 0.3f);
-        return std::sqrt(dx*dx + dy*dy) < car_max_speed * eff_dt + detect_r;
+        // T-DT: car_max_speed * dt_ + detect_r
+        return std::sqrt(dx*dx + dy*dy) < car_max_speed * dt_ + detect_r;
     }
 
     // T-DT: KF.correct + 记录雷达点 (绝对时间戳，对齐 T-DT)
-    void update(const pcl::PointXY& input) {
+    void update(const pcl::PointXY& input, double stamp) {
         cv::Mat meas(2, 1, CV_32F);
         meas.at<float>(0) = input.x;
         meas.at<float>(1) = input.y;
@@ -161,20 +188,30 @@ struct KalmanFilterPlus {
         has_updated = true;
         last_time = 0;
         hits++;
-        history.push_back({now_sec(), input});
+        history.push_back({stamp, recv_sec(), input});
         if (history.size() > MAX_HISTORY) history.pop_front();
     }
 
     // T-DT 时间匹配: 找 history 中绝对时间最近的点
-    void cameraMatch(float field_x, float field_y, int color, int number) {
+    //还有小问题 可能导致 身份固化
+    void cameraMatch(double stamp, float field_x, float field_y, int color, int number) {
         if (history.empty()) return;
         const double TIME_THRESHOLD = 1.0;
-        double now_t = now_sec();
+        bool use_source = (stamp > 0.0);
+        if (use_source) {
+            bool any_source = false;
+            for (const auto& h : history) {
+                if (h.stamp > 0.0) { any_source = true; break; }
+            }
+            if (!any_source) use_source = false;
+        }
+        const double target = use_source ? stamp : recv_sec();
         double best_differ = 1e9;
-        pcl::PointXY best_point = history.front().second;
-        for (auto& [t, pt] : history) {
-            double differ = std::abs(t - now_t);
-            if (differ < best_differ) { best_differ = differ; best_point = pt; }
+        pcl::PointXY best_point = history.front().pt;
+        for (const auto& h : history) {
+            const double t = use_source ? h.stamp : h.recv;
+            const double differ = std::abs(t - target);
+            if (differ < best_differ) { best_differ = differ; best_point = h.pt; }
         }
         if (best_differ > TIME_THRESHOLD) return;
         float dx = best_point.x - field_x;
@@ -252,17 +289,16 @@ public:
         kf_delete_time_ = fc["max_inactive_time"].as<float>(3.0f);
         kf_max_speed_   = fc["max_velocity"].as<float>(2.5f);
         kf_detect_r_    = fc["jump_threshold"].as<float>(1.0f);
-        float db_eps = det_cfg["lidar"]["cluster_eps"].as<float>(0.15f);
-        int db_min   = det_cfg["lidar"]["cluster_min_samples"].as<int>(7);
-        cluster_ = std::make_unique<DBSCANCluster>(db_eps, db_min);
+        // 地面聚类已迁到 lidar 节点（lidar_clusters），radar 不再持有地面 DBSCAN
 
         tf_buf_ = std::make_shared<tf2_ros::Buffer>(this->get_clock());
         tf_lis_ = std::make_shared<tf2_ros::TransformListener>(*tf_buf_);
         rclcpp::QoS qos(rclcpp::KeepLast(3), rmw_qos_profile_sensor_data);
         rclcpp::QoS qr(rclcpp::KeepLast(10)); qr.reliable();
 
+        // 簇质心由 lidar 节点产出（GPU 邻域表 + 原 BFS），map 系，intensity=点数
         sub_pcd_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-            "target_pointcloud", qr, std::bind(&RadarNode::pcdCb, this, std::placeholders::_1));
+            "lidar_clusters", qr, std::bind(&RadarNode::clusterCb, this, std::placeholders::_1));
         sub_det_ = create_subscription<detect_result::msg::Robots>(
             "detect_result", qos, std::bind(&RadarNode::detectCb, this, std::placeholders::_1));
         sub_other_ = create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -299,7 +335,6 @@ private:
     };
     std::deque<DetectFrame> detect_cache_;
     std::mutex detect_cache_mutex_;  // T-DT: vector<Kalman_filter_plus> KFs
-    std::unique_ptr<DBSCANCluster> cluster_;
 
     // ---- 无人机检测 ----
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_other_;
@@ -365,12 +400,13 @@ private:
         stat_detect_frames_++;
         // 立即用 detect 结果对每个 KF 做 cameraMatch
         std::lock_guard<std::mutex> lock(kf_mutex_);
+        const double stamp = rclcpp::Time(msg->header.stamp).seconds();
         for (auto& d : msg->detect_results) {
             if (d.label.size() < 2) continue;
             auto [color, number] = parseLabel(d.label);
             if (color == 1 || number < 0) continue;
             for (auto& kf : KFs_) {
-                kf.cameraMatch(d.field_x, d.field_y, color, number);
+                kf.cameraMatch(stamp, d.field_x, d.field_y, color, number);
             }
         }
         // 同时缓存最近 detect 结果，给 pcdCb 做时间对齐参考
@@ -432,6 +468,7 @@ private:
     }
 
     // 将无人机 KF 追加到 Locations 消息
+    //新赛季没用了 后面在删除
     void appendAirLocations(detect_result::msg::Locations& lm) {
         std::lock_guard<std::mutex> lock(kf_air_mutex_);
         for (auto& kf : KFs_air_) {
@@ -456,9 +493,10 @@ private:
     }
 
     // T-DT: callback — 点云主处理，严格对齐每一行
-    void pcdCb(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
+    // 聚类结果回调：lidar 已给出 map 系簇质心，radar 只做 EKF（不再做聚类）
+    void clusterCb(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
         stat_pcd_frames_++;
-        // T-DT: 点云转 PCL
+        const double stamp = rclcpp::Time(msg->header.stamp).seconds();
         // 清空 detect 缓存（detectCb 已经做了 cameraMatch）
         {
             std::lock_guard<std::mutex> lock(detect_cache_mutex_);
@@ -467,26 +505,18 @@ private:
                 while (detect_cache_.size() > 1) detect_cache_.pop_front();
             }
         }
-        pcl::PointCloud<pcl::PointXYZ> cloud;
-        pcl::fromROSMsg(*msg, cloud);
-        if (cloud.empty()) return;
-
-        // DBSCAN 聚类（T-DT 的输入是聚类中心，这里需要对原始点云聚类）
-        auto clus = cluster_->cluster(cloud);
         std::vector<pcl::PointXY> points;
-        for (auto& pts : clus) {
-            if (pts.empty()) continue;
-            Eigen::Vector3f center(0,0,0);
-            for (auto& p : pts) center += p;
-            center /= pts.size();
-            Eigen::Vector4d h(center(0), center(1), center(2), 1);
-            auto w = r2f_ * h;
+        points.reserve(static_cast<size_t>(msg->width) * static_cast<size_t>(msg->height));
+        sensor_msgs::PointCloud2ConstIterator<float> it_x(*msg, "x");
+        sensor_msgs::PointCloud2ConstIterator<float> it_y(*msg, "y");
+        for (; it_x != it_x.end(); ++it_x, ++it_y) {
             pcl::PointXY pt;
-            pt.x = w(0); pt.y = w(1);
+            pt.x = *it_x;      // 已是 map 系
+            pt.y = *it_y;
             points.push_back(pt);
         }
         // ===== 单次加锁：predict → match(可选) → cleanup → publish =====
-        // 即使无雷达聚类点，仍需 predict + cleanup + publish（纯视觉 KF 不应被雷达锁死）
+        // 即使无雷达聚类点，仍需 predict + cleanup + publish
         auto lm = std::make_unique<detect_result::msg::Locations>();
         {
             std::lock_guard<std::mutex> lock(kf_mutex_);
@@ -497,33 +527,29 @@ private:
                 kf.has_updated = false;
             }
 
-            // Step 2: 仅当有雷达聚类点时做 match + update
+            // Step 2: 仅当有雷达聚类点时做 match + update（T-DT：逐点匹配，多点可更新同一 KF）
             if (!points.empty()) {
-                for (auto& pt : points) {
+                for (const auto& pt : points) {
                     std::vector<int> match_indices;
                     for (int i = 0; i < (int)KFs_.size(); ++i) {
-                        if (KFs_[i].match(pt))
-                            match_indices.push_back(i);
+                        if (KFs_[i].match(pt)) match_indices.push_back(i);
                     }
-
                     if (match_indices.empty()) {
-                        KalmanFilterPlus kf(pt, 0);
+                        KalmanFilterPlus kf(pt, stamp);
                         kf.delete_time   = kf_delete_time_;
                         kf.car_max_speed = kf_max_speed_;
                         kf.detect_r      = kf_detect_r_;
                         KFs_.push_back(kf);
-                    } else if (match_indices.size() == 1) {
-                        KFs_[match_indices[0]].update(pt);
                     } else {
-                        float min_dist = 1e9f;
-                        int min_index = match_indices[0];
-                        for (int idx : match_indices) {
-                            float d = std::sqrt(
-                                std::pow(KFs_[idx].predict_point.x - pt.x, 2) +
-                                std::pow(KFs_[idx].predict_point.y - pt.y, 2));
-                            if (d < min_dist) { min_dist = d; min_index = idx; }
+                        int best_i = match_indices[0];
+                        float best_d = std::hypot(KFs_[best_i].predict_point.x - pt.x,
+                                                  KFs_[best_i].predict_point.y - pt.y);
+                        for (size_t j = 1; j < match_indices.size(); ++j) {
+                            float d = std::hypot(KFs_[match_indices[j]].predict_point.x - pt.x,
+                                                 KFs_[match_indices[j]].predict_point.y - pt.y);
+                            if (d < best_d) { best_d = d; best_i = match_indices[j]; }
                         }
-                        KFs_[min_index].update(pt);
+                        KFs_[best_i].update(pt, stamp);
                     }
                 }
             }
@@ -555,7 +581,7 @@ private:
                     [&](auto& p) { return std::chrono::duration<double>(now - p.first).count() > 10.0; }),
                 last_known_locs_.end());
 
-            // Step 4: 每个 KF 独立发布，同 cid 取 hits 最大去重，位置钳位防飘
+            // Step 4: 与 T-DT 一致，同 cid 的多个 KF 按 KF 顺序后写覆盖
             std::map<int, const KalmanFilterPlus*> best_per_cid;
             for (auto& kf : KFs_) {
                 if (kf.detect_history.empty()) continue;
@@ -577,9 +603,7 @@ private:
                     my7   = (cid == 107);
                 }
                 if (!(debug_publish_all_ || enemy || my7)) continue;
-                auto it = best_per_cid.find(cid);
-                if (it == best_per_cid.end() || kf.hits > it->second->hits)
-                    best_per_cid[cid] = &kf;
+                best_per_cid[cid] = &kf;
             }
             for (auto& [cid, kf] : best_per_cid) {
                 detect_result::msg::Location loc;
@@ -602,6 +626,7 @@ private:
 
     // ---- 无人机回调：聚类 → KF 跟踪 → 发布 ----
     void otherCb(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
+        const double stamp = rclcpp::Time(msg->header.stamp).seconds();
         pcl::PointCloud<pcl::PointXYZ> cloud;
         pcl::fromROSMsg(*msg, cloud);
         if (cloud.empty()) return;
@@ -638,7 +663,7 @@ private:
                     if (KFs_air_[i].match(pt)) match_indices.push_back(i);
                 }
                 if (match_indices.empty()) {
-                    KalmanFilterPlus kf(pt, 0);
+                    KalmanFilterPlus kf(pt, stamp);
                     kf.delete_time   = kf_air_delete_time_;
                     kf.car_max_speed = kf_air_max_speed_;
                     kf.detect_r      = kf_air_detect_r_;
@@ -652,7 +677,7 @@ private:
                                              KFs_air_[match_indices[j]].predict_point.y - pt.y);
                         if (d < best_d) { best_d = d; best_i = match_indices[j]; }
                     }
-                    KFs_air_[best_i].update(pt);
+                    KFs_air_[best_i].update(pt, stamp);
                 }
             }
             for (int i = (int)KFs_air_.size() - 1; i >= 0; --i) {
@@ -663,49 +688,6 @@ private:
             }
         }
 
-        // 构建合并消息（地面 + 无人机），同 pcdCb 的去重+钳位逻辑
-        auto lm = std::make_unique<detect_result::msg::Locations>();
-        {
-            std::lock_guard<std::mutex> lock(kf_mutex_);
-            std::map<int, const KalmanFilterPlus*> best_per_cid;
-            for (auto& kf : KFs_) {
-                if (kf.detect_history.empty()) continue;
-                int color  = kf.getColor();
-                int number = kf.getNumber();
-                if (number < 0 || number >= (int)labels_.size()) continue;
-                std::string label;
-                if (color == 0)      label = "B" + labels_[number];
-                else if (color == 2) label = "R" + labels_[number];
-                else continue;
-                int cid = labelToCarId(label);
-                if (cid == 0) continue;
-                bool enemy = false, my7 = false;
-                if (my_color_ == "Red") {
-                    enemy = (cid >= 100); my7 = (cid == 7);
-                } else {
-                    enemy = (cid < 100 && cid > 0); my7 = (cid == 107);
-                }
-                if (!(debug_publish_all_ || enemy || my7)) continue;
-                auto it = best_per_cid.find(cid);
-                if (it == best_per_cid.end() || kf.hits > it->second->hits)
-                    best_per_cid[cid] = &kf;
-            }
-            for (auto& [cid, kf] : best_per_cid) {
-                detect_result::msg::Location loc;
-                loc.x  = std::clamp(kf->predict_point.x, -2.0f, 30.0f);
-                loc.y  = std::clamp(kf->predict_point.y, -2.0f, 17.0f);
-                loc.z  = 0.0f;
-                loc.id = cid;
-                loc.label = (kf->getColor() == 2) ? "Red" : "Blue";
-                lm->locs.push_back(loc);
-            }
-            for (auto& [t, loc] : last_known_locs_) {
-                if (best_per_cid.find(-loc.id) != best_per_cid.end()) continue;
-                lm->locs.push_back(loc);
-            }
-        }
-        appendAirLocations(*lm);
-        if (!lm->locs.empty()) pub_loc_->publish(std::move(lm));
     }
 };
 
