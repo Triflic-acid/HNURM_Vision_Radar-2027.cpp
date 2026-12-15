@@ -1,398 +1,307 @@
+
 # RM_radar_Cpp_2027 系统分析报告
 
-> 分析日期：2026-08-03
-> 依据：全项目源码精读（hnurm_radar / registration / detect_result / scripts / configs / 启动脚本）+ git 历史 + 已有 KNOWN_ISSUES.md 复核
-> 符号约定：🔴 高 | 🟡 中 | 🟢 低 | ✅ 已验证 | 📋 源码推断 | ✨ 本次新发现（KNOWN_ISSUES 未收录）
+> 初版：2026-08-03；最近更新：2026-12-15
+> 依据：当前工作树源码 / configs / CMake / 消息定义（工作树 HEAD：`dbba1e0`，对应 2026-12-15 的改动）
+> 符号约定：🔴 高 | 🟡 中 | 🟢 低 | ✅ 已核对源码 | 📋 源码推断，未运行实测
 
 ---
 
 ## 一、项目概述
 
-湖南大学 RoboMaster 2027 雷达站（C++/ROS2 Humble 实现）：激光雷达 + 单目相机 → 3 阶段 TensorRT 推理 → KF 融合 → 实时定位（/location）→ 哨兵辅助决策（/sentry_targets）→ 裁判系统串口上报（0x0305 坐标 + 0x0301 双倍易伤）。
+湖南大学 RoboMaster 2027 雷达站（C++ / ROS2 Humble）：激光雷达 + 单目相机 → 4 阶段 TensorRT 视觉推理（车 / 装甲 / 数字 / 飞镖闸门）→ GPU 点云处理与聚类 → KF 融合定位（`location`）→ 小地图显示、裁判系统串口上报、调试 Web UI。
 
 - 硬件：Livox HAP（激光雷达）、Hikvision CH-120-10UC（3072×2048 BayerRG8）、RTX 5060+（CC 12.0）
-- 软件栈：ROS2 Humble / CUDA+TensorRT 10.x / OpenCV 4 / PCL 1.12 / small_gicp + Quatro + TEASER++ / Livox-SDK2 / MVS SDK
+- 软件栈：ROS2 Humble / CUDA + TensorRT 10.x / OpenCV 4 / PCL 1.12 / small_gicp + Quatro + TEASER++ / Livox-SDK2 / MVS SDK
 - 前身：HNURM-radar-2026（Python）；设计对齐：T-DT 2025 Radar
 
-### 关键设计决策（来自代码事实）
+### 当前节点（以 CMake 为准）
 
-1. **坐标系**：PCD 地图 = 裁判系统坐标系（红方补给站为原点，X 朝蓝 28m，Y 朝红方停机坪 15m）。`main_config.yaml:1-6`
-2. **ID 约定**：R1-R7 → 1-7；B1-B7 → 101-107；`debug_coordinate_publish=true` 时全量发布，**比赛必须 false**（仅敌军 + 己方哨兵 7/107）。radar.cpp:569-579
-3. **颜色来源**：detect 丢弃 Stage2 模型颜色输出，改用装甲板 ROI 的 BGR 通道均值差分 + 7 帧多数投票（设计选择，2.5 详述）
-4. **雷达点云坐标系**：DBSCAN 在 lidar 系聚类 → 中心点 × T_map_lidar（r2f_）转 map 系 → 匹配/发布均用 map 系
-5. **last_known 轨迹**：KF 超时删除前保存最后已知位置（负 id），10s 有效，live KF 覆盖时跳过（radar.cpp:532-556）
+| 节点 | 文件 | 状态 / 职责 |
+|------|------|------------|
+| `detect` | `detect.cpp` + `infer.cu` + `tracker.cpp` | 4 阶段 TensorRT + SORT 车辆追踪 + 3 帧身份投票；发布 `detect_result` / `detect_view` |
+| `lidar` | `lidar.cpp` + `lidar_gpu.cu` | GPU 距离过滤 / TF / 分区 / 背景减除；聚类并发布 `lidar_pcds`、`lidar_clusters` 等 |
+| `radar` | `radar.cpp` | 地面车辆 KF 融合（订阅 `lidar_clusters` + `detect_result`），无人机 KF；发布 `location` |
+| `hik_camera_node` | `hik_camera_node.cpp` | 海康 MVS 驱动 + 共享内存 `/hik_camera` |
+| `display_panel` | `display_panel.cpp` | 场地小地图 + 订阅 `location` / `sentry_targets` / `ai_nav`；发布 `/map_view` |
+| `judge_messager` | `judge_messager.cpp` | 串口通信（0x0305 坐标 + 0x0301 双倍易伤） |
+| `registration_node` | `registration/` | Quatro + small_gicp 配准，发布 TF `map→livox_frame` |
+| `web_ui_node` | `radar_web_ui/` | 调试 Web UI（端口 8766），含地图 / 解析波 / 运行状态三页 |
+| `livox_ros_driver2_node` | `livox_ros_driver2/` | Livox HAP 驱动 |
+| `detect_dart_test` | — | **已停用**（CMake 注释，源码不在仓库，本地 `tmp/` 有副本） |
+| `sentry_decision` | — | **已停用**（CMake 注释，源码不在仓库，本地 `tmp/` 有副本） |
+| `ai_decision` | — | **已停用**（CMake 注释，源码不在仓库，本地 `tmp/` 有副本） |
+
+### 关键设计约定（当前代码）
+
+1. **坐标系**：PCD 地图 = 裁判系统坐标系（红方补给站原点，X 朝蓝 28m，Y 朝红方停机坪 15m）。`configs/main_config.yaml:1-17`
+2. **ID 约定**：R1-R7 → 1-7；B1-B7 → 101-107；`debug_coordinate_publish=true` 时全量发布，**比赛必须 false**（仅敌军 + 己方哨兵 7/107）。
+3. **身份来源**：`detect` 直接使用 Stage2 模型颜色（0=D / 1=R / 2=B）+ Stage3 数字，不再使用 BGR 通道均值差分定色。颜色 / 数字做 3 帧多数投票；当帧代表装甲为 `D` 时置 `is_dead=true`，输出颜色回退最近存活色，无历史颜色时 `label` 为 `D+数字`。
+4. **点云 / 聚类**：`lidar` 在 GPU 上完成距离过滤、TF→map、分区与背景减除，再对 3 帧累积的场内动态点做聚类，发布 map 系簇质心 `lidar_clusters`；`radar` 不再做地面 DBSCAN，只消费 `lidar_clusters` 做 KF。无人机通道仍在 `radar` 内用 `livox/lidar_other` 做 DBSCAN。
+5. **时间对齐**：`detect` 在 `Robots.header.stamp` 填入图像时间戳；`lidar_clusters.header.stamp` 取源点云时间戳；`radar::cameraMatch` 优先用消息时间戳，轨迹历史无源时间戳时回退本地接收时间。
+6. **last_known 轨迹**：KF 超时删除前保存最后已知位置（负 id），10s 有效；live KF 覆盖同 id 时跳过。
+7. **本仓库保留文档**：`README.md` 与本文；其余历史分析 / 计划文档已从仓库移除（本地保留）。
 
 ---
 
 ## 二、架构与数据流
 
-```
-                    ┌────────────────────────────────────────────────┐
-  Livox HAP ──/livox/lidar──→ [lidar] 距离过滤→TF→分区→kd-tree背景减除→3帧累积
-                    │          target_pointcloud / livox/lidar_other   │
-                    │                                                   ▼
-  海康相机 ──shm──→ [detect] ──detect_result──→ [radar]                │
-  (hik/rosbag)     3阶段TRT+TrackHistory        DBSCAN→KF融合→location   │
-                    │                             │      │              │
-                    │              last_known┘ 无人机KF┘              │
-                    │                location ──→ [display_panel]      │
-                    │                location ──→ [sentry_decision]    │
-                    │                sentry_targets ──→ [display_panel]│
-                    │                location ──→ [judge_messager]→串口 │
-                    ▼                                                   ▼
-              [registration] ──TF map→livox_frame──→ 供 lidar/radar 坐标变换
+```text
+                 ┌── detect_result（带图像时间戳）──┐
+相机 / rosbag ──→ detect                              │
+                 4 阶段 TRT + SORT 车辆追踪             │
+                                                       ▼
+Livox HAP ──→ lidar ──lidar_clusters（map 系质心）──→ radar ──location──→ display_panel
+              │ GPU：距离过滤 / TF / 分区 / 背景减除 / 聚类   │ KF 融合 + 身份确认   ├─→ judge_messager
+              ├──livox/lidar_other────────────────────→（无人机 KF）                  └─→ radar_web_ui
+              ├──lidar_pcds（10Hz）──→ registration ──TF map→livox_frame──→ lidar / radar
+              └──target_pointcloud / background_map_debug ──→ 显示 / 调试
 ```
 
-### 话题与 QoS 矩阵
+### 话题与 QoS 矩阵（2026-12-15）
 
 | 话题 | 发布端 | 订阅端 | QoS |
 |------|--------|--------|-----|
-| /livox/lidar | livox_ros_driver2 | lidar | reliable(10) |
-| target_pointcloud | lidar | radar | reliable(10) |
-| livox/lidar_other | lidar | radar | reliable(10) |
-| detect_result | detect | radar | sensor_data(3) |
-| location | radar | display_panel / sentry_decision / judge_messager | reliable(10) / best_effort(5) |
-| sentry_targets | sentry_decision | display_panel | reliable(5) |
-| lidar_pcds | lidar(100Hz 重发缓存) | registration | reliable(10) |
-| /global_pcd_map | registration(0.5Hz) | rviz | reliable |
-| /map_view | display_panel(每5帧) | 外部查看 | reliable(1) |
-| image_raw / /compressed_image | hik / rosbag | detect | sensor_data(3) |
+| `/livox/lidar` | livox 驱动 | lidar | lidar 订阅 reliable(10) |
+| `lidar_pcds` | lidar（10Hz 重发缓存） | registration | 发布 reliable(10)；订阅 SensorDataQoS（best effort） |
+| `lidar_clusters` | lidar | radar | reliable(10) |
+| `target_pointcloud` | lidar | radar_web_ui / rviz | 发布 best_effort(5)；Web UI best_effort(5) |
+| `background_map_debug` | lidar | rviz / 调试 | best_effort(5) |
+| `livox/lidar_other` | lidar | radar、radar_web_ui | 发布 reliable(10)；radar reliable(10)，Web UI best_effort(5) |
+| `detect_result` | detect | radar、radar_web_ui | 发布 sensor_data（best effort, depth 3）；radar sensor_data；Web UI reliable(5)（见 4.1） |
+| `detect_view` | detect | radar_web_ui | 发布 sensor_data（best effort, depth 3）；Web UI reliable(2)（见 4.1） |
+| `location` | radar | display_panel、judge_messager、radar_web_ui | 发布 reliable(10)；display_panel reliable(10)，judge best_effort(5)，Web UI reliable(10) |
+| `sentry_targets` | （sentry_decision 停用，当前无发布者） | display_panel、radar_web_ui | reliable |
+| `ai_nav` | （ai_decision 停用，当前无发布者） | display_panel、radar_web_ui | reliable |
+| `/map_view` | display_panel | radar_web_ui / rviz | reliable(1) |
+| `/global_pcd_map` | registration（0.5Hz） | rviz | reliable |
+| `image_raw` | hik_camera_node | 外部查看 | reliable |
+| `/compressed_image` | rosbag | detect（rosbag 模式） | sensor_data |
+| `/initialpose` | 外部标定工具 | registration | 默认 |
+
+### 消息接口
+
+- `DetectResult.msg`：`xyxy_box`、`xywh_box`、`track_id`、`label`、`confidence`、`is_dead`、`field_x/y/z`。`label` 语义为 `R1`/`B3`，死亡且无历史颜色时为 `D1`。
+- `Robots.msg`：新增 `std_msgs/Header header`（detect 填图像时间戳，供 radar 时间对齐）+ `DetectResult[] detect_results`。
+- `Locations.msg` / `Location.msg`：`Location` 含 `x/y/z`、`id`、`label`（`"Red"` / `"Blue"`）。
+- **detect 当前只填充 `xyxy_box`、`label`、`is_dead`、`field_x/field_y`**；`xywh_box`、`confidence`、`track_id` 未填充（详见 4.1）。
 
 ---
 
 ## 三、模块级分析
 
-### 3.1 detect（detect.cpp 633 行 + infer.cu 335 行 + tracker.cpp 237 行）
+### 3.1 detect（`detect.cpp` 722 行 + `infer.cu` 401 行 + `tracker.cpp` 250 行）
 
-**流水线**：多线程四段式 —— 采集（hik 共享内存轮询 / rosbag 解码线程）→ 处理（单线程，取最新帧丢弃积压）→ 显示 → 发布。
+**流水线**：多线程四段式 —— 采集（hik 共享内存轮询 / rosbag 解码线程 / else 分支订阅 `image`）→ 处理（单线程，取最新帧丢弃积压）→ 显示 → 发布。
 
-```
-原图 ──cv::resize(1280²)──→ Stage1 整车YOLO(conf 0.57) → N×框
-  └ 每框 expand×1.2 → Stage2 装甲板YOLO(192², conf 0.5) → 每车M块装甲
-      └ 每装甲 expand×1.1 → Stage3 数字ResNet(64²) → labels[1,2,3,4,S,Q]
-之后：车辆框→ObjectTracker(IoU 贪心, thr 0.3) → track_id
-      装甲板归属到车（中心点落在车内 + IoU 最大化）
-      每车取置信度最高装甲板 → BGR差分定色 → 7帧多数投票 → detect_result
+```text
+原图
+ ├─ Stage1 1280² 整车 YOLO → N 个车框
+ │    └─ 每车 ROI 裁剪 → Stage2 192² 装甲板 YOLO → 每车 M 块装甲
+ │         └─ 每装甲 expand×1.1 → Stage3 196² 数字分类 → labels = [1,2,3,4,S]
+ ├─ StageD 640² 飞镖闸门 YOLO11n（整帧，独立分支）
+ └─ 车辆框 → ObjectTracker（SORT：7 维 Kalman + IoU 匈牙利）→ track_id
+      装甲板通过 InferArmor.car_index 直接归属到车，再回填 track_id
+      每车按 armor_conf 取代表装甲 → 3 帧多数投票 → detect_result
       pixelToField(单应变换) → field_x/y
 ```
 
 **关键事实**：
-- Stage1 输出 `300×6 [x1,y1,x2,y2,conf,cls]`，模型内嵌 EfficientNMS，GPU 完成（infer.cu:208-218 仅 conf 过滤 + 钳位）
-- Stage2 是**循环单张 enqueue**（伪批量，引擎 batch=1）；Stage3 每块装甲板一次 `cudaStreamSynchronize`（流水线断点）
-- 数字置信度（stage3 conf）**未过滤**（`stage_three_conf` 配置未消费）；`probs[max_idx]` 仅作绘制用
-- TrackHistory（detect.cpp:556-580）：每 track_id 7 帧滑窗，颜色/数字独立多数投票，miss≥5 帧清历史
-- `SimpleKalmanFilter`（tracker.cpp:42）`predict()` 从未被调用 —— 纯死代码，匹配纯 IoU
 
-**耗时基线（README）**：Stage1 ~17ms / Stage2 ~7ms / Stage3 ~1ms
+- 配置来自 `configs/detector_config.yaml`（模型路径、各阶段阈值、数字标签、`stage_dart_*`）；`main_config.yaml` 提供 `my_color`、`camera.mode`、最小地图路径等。配置文件按相对路径加载，依赖项目根目录为 CWD。
+- **stage_dart（飞镖闸门检测）**：`InferEngine::runDartStage` 用 640×640 整帧 letterbox + BGR 直通预处理，模型内嵌 NMS，输出 `[1,300,6]`（x1,y1,x2,y2,conf,cls）；按 `stage_dart_conf` 过滤并按模型坐标系反 letterbox；类别默认 `gate_closed` / `gate_partial` / `gate_open`。`detect.cpp` 取置信度最高框作为当前帧闸门状态，绘制到 `detect_view`（closed 红 / partial 橙 / open 绿），并在 5s 统计日志打印 `[StageD 闸门]` 耗时与状态。**状态当前不进入任何消息 / 话题**。
+- 阶段顺序：Stage1 → StageD → Stage2/3。StageD 与装甲链路无数据依赖。
+- 追踪器：`ObjectTracker(0.3f, 30, 3)`；状态 `[cx,cy,s,r,vx,vy,vs]`；IoU 阈值 0.3 的匈牙利匹配；`hits < min_hits` 时返回 -1；`trackHits(id)` 供同帧同身份去重。
+- 身份历史：`TrackHistory` 窗口 3 帧；同帧同 `label` 只发一个（优先命中次数 → `armor_conf` → track id）；`missed >= 5` 清理。
+- 消息字段：`Robots.header.stamp = 输入图像时间戳`；只填 `xyxy_box`、`label`、`is_dead`、`field_x/field_y`。
+- 统计：每 5s 日志打印 FPS、Stage1/2/3/D 耗时、StageD 当前状态、`detect_result` 数量。
+- 显示：`detect_view` 发布原图上叠加检测框后的图像；本机还开 OpenCV 窗口（Detector、MiniMap）。
+- 配置中 `stage_three_conf`、`tracker_path`、`params.life_time`、`filter.process_noise/measurement_noise`、`is_record/record_fps` 未被消费（见 4.1）。
 
-### 3.2 lidar（lidar.cpp 317 行）
+### 3.2 lidar（`lidar.cpp` 427 行 + `lidar_gpu.cu` 583 行）
 
-```
-原始点云 → 距离过滤(1~40m) → 缓存10帧(100Hz重发 lidar_pcds) → TF→map
-→ 分区: main(场地内 z<1.4 且非双方停机坪斜线区) / other(无人机区+飞镖区)
-→ kd-tree 背景减除(阈值 0.20m) → 3帧累积 → target_pointcloud(转回lidar系)
-```
-
-**关键事实**：
-- `main_cond`（lidar.cpp:202-206）排除：场外(x<3||x>28||y<0||y>15)、高空(z<0||z>1.4)、双方停机坪(双斜线平行四边形区)
-- 无人机区（lidar.cpp:125-136）：Blue x∈[13.5,27]×y∈[0.5,4.5]；Red x∈[2,14.5]×y∈[10.5,14.3]；z∈[1.7,3.5]
-- 飞镖区：蓝方堡垒右上角引导灯附近小立方体（isDartRegion）
-- 背景地图：**硬编码 `/home/syh/rm_lidar_2027/HNURM-radar-2026/data/pointclouds/background/RM2025.pcd`**，完全忽略 config `lidar.background_map_path` 🔴（KNOWN_ISSUES 1.2）
-- 体素降采样 0.1f 硬编码（config `lidar.voxel_size` 未消费）
-
-### 3.3 radar（radar.cpp 717 行）— 系统核心
-
-对齐 T-DT kalman_filter.cpp 的完整实现：
-
-```
-pcdCb (10Hz)：
-  Step1: 全部 KF predict（固定 dt 取自 get_time()，has_updated 复位）
-  Step2: DBSCAN(eps=0.15, min=7) → 聚类中心×T_map_lidar → match(≤max_speed·min(dt,0.3)+r)
-         → 单匹配 update / 多匹配取最近 / 无匹配新建 KF
-  Step3: last_time>delete_time(3.0) → 有身份则存 last_known(-cid, 10s) → 删 KF
-  Step4: 每 KF 发布, 同 cid 取 hits 最大, 位置钳位[-2,30]×[-2,17]
-  Step5: append 无人机(livox/lidar_other 回调独立维护 KFs_air_)
-
-detectCb: 立即对全部 KF cameraMatch（时间窗口 1s + 空间半径 detect_r）
-身份: parseLabel → getColor(多数投票,平票取最后,D不投) + getNumber(当选颜色数字票多数)
-```
-
-**无人机通道**（otherCb）：DBSCAN(eps=0.3, min=5) → KF(max_speed=10, delete_time=3) → hits≥3 发布；颜色迟滞 x<13.5→Red(6)/x>14.5→Blue(106)，死区按 KF 缓存（**以指针为 key，vector 扩容后失效** 🟡 2.8）
-
-**关键事实**：
-- KF 噪声 sigma_q=50 / sigma_r=0.1 **硬编码**（radar.cpp:88-89），config `filter.process_noise/measurement_noise` 与 Q/R 无关
-- `kf_delete_time_` 默认 1.5f（radar.cpp:287 初始化），config `max_inactive_time=3.0` 覆盖生效
-- `detect_cache_`（radar.cpp:296-301, 377-381, 462-469）：只写不读，纯死代码 ✨🟢
-- rosbag 模式下订阅 `compressed_image_topic` 但回调为空（radar.cpp:272-276）—— 无实际用途 ✨🟢
-- TF 未就绪时 r2f_=Identity 继续发布（radar.cpp:390-392）—— 启动初期会输出 livox 系伪坐标 ✨🟡
-
-### 3.4 display_panel（display_panel.cpp 282 行）
-
-15fps 绘制：场地底图（std_map 缩放 2800×1500）→ 车辆圆形标记（id 大字 + 坐标）→ UAV 菱形 + 高度 → last_known 灰叉 → 哨兵决策标记（SENTRY 白点 / ALERT 箭头 / NAV 绿菱 / DEF/ATK 模式标签）。
-
-**关键事实**：
-- `std_map_rel[0]`（display_panel.cpp:31）：空字符串时是 UB（config 恒有值，防御性问题）✨🟢
-- 地图路径 `$HOME/rm_lidar_2027/RM_radar_Cpp_2027` 拼接（display_panel.cpp:34）—— **机器路径硬编码** ✨🔴（同 1.2 一类问题）
-- PATH 路径线查找 `"ATTACK"/"PATH"` 标签，但 sentry_decision 实际发 `"DEF"/"ATK"` —— 路径线永不绘制 🟡（2.2）
-- QoS 不匹配：location 订阅 reliable 而 radar 发布可靠，OK；但 sentry_targets 发布 reliable、此处订阅 reliable，OK（README 记录一致）
-
-### 3.5 sentry_decision（sentry_decision.cpp 186 行）
-
-0.5s 节流处理 location → 哨兵实时位置（自速度估计）→ 五分区攻防判定 → 敌重心（距离倒数加权，权重 type: Hero5/Eng3/Inf2/Sentry1/Outpost0.5）→ NAV=重心+偏哨兵侧 3m + 速度方向补偿 + 0.5m 迟滞 → 输出。
-
-**关键事实**：
-- `CostMap cm_` 只 load 不接线（pathLength/navPoint/at 从未调用）—— A* 避障未完成 🟡（2.3）
-- cost_map.h 注释「28×15 像素 1px=1m」与实际 W=56/H=30（0.5m/px）**矛盾**；navPoint 输出为半米网格单位 ✨🟡
-- `cfg["sentry"]` 段在**实际 main_config.yaml 中不存在**（README 示例有）—— 哨兵初始位置永远走 fallback（Red→(1.0,7.5)）✨🟢
-
-### 3.6 judge_messager（judge_messager.cpp 216 行）
-
-150ms 循环：location → 6 槽位（Hero/Eng/Inf3/Inf4/Inf5/Sentry，1→0,2→1,3→2,4→3,5→4,7→5）→ 打包 0x0305（每槽 x,y×100，mm 精度）→ 串口写入；同时**无条件发送 0x0301 双倍易伤 times=1**。
-
-**关键事实**：
-- `openSerial` 忽略 bps 参数，恒用 B115200（judge_messager.cpp:148-149）✨🟢（config 声明 115200 恰好一致，改配置会失效）
-- 只写不读（无心跳/应答闭环）；双倍易伤无去抖 —— 对比 Python 版有 referee_receiver 完整接收闭环，C++ 版退化 🟡（2.4）
-- 0x0301 的 sub_cmd 0x0121 / receiver 0x8080 / times=1 均为硬编码
-
-### 3.7 registration（registration_node.cpp 789 行）
-
-订阅 `lidar_pcds`（100Hz 缓存点云）→ 2s 定时器触发配准：
-
-```
-初始位姿获取（优先级）：config 注入(initial_pose.red/blue, yaw) → /initialpose 话题 → Quatro 全局配准
-use_fixed 模式: Quatro bootstrap(3帧累积) → 之后 small_gicp(GICPFactor) 迭代
-配准结果 → TF map→livox_frame（10ms 定时器转发）
+```text
+原始点云（lidar 系）
+ → GPU：距离过滤(1~40m) + TF→map + 分区 + 背景体素减除
+     ├─ filtered（距离过滤后的全部点，lidar 系）→ lidar_pcds（10Hz 重发缓存）
+     ├─ 场内动态点（lidar 系）3 帧累积 → target_pointcloud（best effort）
+     ├─ 无人机区 / 飞镖区点 3 帧累积 → livox/lidar_other
+     └─ 场内动态点累积 → GPU eps 邻域表 + CPU BFS 聚类
+           → 质心 × T_lidar2map → lidar_clusters（map 系，intensity=簇点数）
 ```
 
 **关键事实**：
-- `use_quatro_`（纯 Quatro 每帧配准）、`!use_quatro_`（纯 small_gicp）两套分支
-- 首次配准有跳变防护：config 初始位姿引导时，ICP 结果平移跳变 >8m 判定对称误匹配拒绝（registration_node.cpp:546-560）
-- 连续失败 >1 次自动 reset 等待新初始位姿
-- 🔴 **数据竞争**：pointcloud_sub_callback（订阅线程）写 source_cloud_ 与 timer_callback（2s 定时器）读 —— 无锁（MultiThreadedExecutor 下真实竞态）🟡（2.7）
-- 启动参数默认 pcd_file=/home/rm/unit_test/ws/src/target.pcd —— 由 launch 从 main_config.yaml 注入覆盖
 
-### 3.8 hik_camera_node（397 行）
+- GPU 背景网格由静态地图一次性构建（cell = `background_threshold`）；地图从硬编码路径加载（见 4.1）。
+- TF 获取失败时降级为 `filter_only=true`：只做距离过滤并照常发布 `lidar_pcds`，避免 registration 无法获得点云、反过来又无法产生 TF 的启动死锁。
+- 分区与旧 CPU 实现一致（`isMainCondD` / 无人机区 / 飞镖区）；GPU kernel 同时统计飞镖区 / 蓝方无人机区 / 红方无人机区点数，`detectAndLog` 只打印告警日志（无人机区 >40 点、飞镖区 >5 点）。
+- 聚类：`lidar` 从 `main_config.yaml` 读取 `cluster_eps`（0.25）/ `cluster_min_samples`（5）；GPU 只做 eps 邻域表（CSR），聚类决策用原 BFS 在 CPU 完成；簇质心 3D 均值加 intensity=簇点数，按源点云时间戳发布。
+- 发布频率：`publishRawLoop` 以 10Hz 重发最近缓存点云到 `lidar_pcds`；`target_pointcloud`、`livox/lidar_other` 在每帧回调里随 3 帧累积发布。
+- QoS：功能链路 reliable；显示用 `target_pointcloud` / `background_map_debug` 为 best_effort(5)。
+- 代码中保留作者备注“聚类有点小问题，后面再优化”，聚类精度 / 稳定性未做实测验证。
 
-海康 MVS 驱动：枚举（index/IP 选择）→ 3072×2048 BayerRG8(60fps) → 转换 BGR8 → 写共享内存（/dev/shm/hik_camera）→ 可选发布 image_raw。
+### 3.3 radar（`radar.cpp` 699 行）
+
+```text
+clusterCb (lidar_clusters，地图系质心):
+  Step1 全部 KF predict（按真实 dt 重建 F/Q，dt 钳制 0.02~0.5s）
+  Step2 逐质心匹配（car_max_speed*dt + detect_r）→ 最近邻 update / 无匹配新建 KF
+  Step3 last_time > max_inactive_time 删除；有视觉身份的存 last_known(-cid, 10s)
+  Step4 同 cid 后写覆盖；按 debug/敌军/己方哨兵过滤；位置钳位 [-2,30]×[-2,17]
+  Step5 appendAirLocations（hits≥3 的无人机 KF）
+
+detectCb (detect_result):
+  用 Robots.header.stamp 对所有 KF 做 cameraMatch（时间窗 1s + 空间半径 detect_r）
+  身份：getColor 颜色多数投票（D 不投）；getNumber 按当选颜色的数字票
+
+otherCb (livox/lidar_other):
+  DBSCAN(0.3/5) → 无人机 KF（max_speed=10、delete_time=3、detect_r=1.5）
+  仅维护 KF，不再发布 location
+```
 
 **关键事实**：
-- 共享内存布局：20B 头（w,h,frame_index,timestamp_ns）+ 4B 编码长度 + "bgr8" + 图像数据 —— 与 detect 的读端**双处硬编码，无公共头文件、无内存屏障/原子** 🟡（3.4）
-- 写入顺序保证（先数据后帧号）是唯一同步机制；detect 端忙轮询 1ms
-- shm 创建时 `shm_unlink` 清理残留 —— 好习惯
 
-### 3.9 HomographyTransformer（71 行）
+- 配置：`filter.max_inactive_time`（1.5）、`filter.max_velocity`（2.5）、`filter.jump_threshold`（1.0）分别映射 `delete_time` / `car_max_speed` / `detect_r`；KF 噪声 `sigma_q=50`、`sigma_r=0.1` 仍硬编码。
+- `parseLabel` 只识别 `B/R` 前缀，颜色其它值按 unknown 处理并在 `detectCb` 跳过；**`is_dead` 与 `D` 前缀当前不被 radar 使用**。
+- `cameraMatch` 的 `TIME_THRESHOLD=1.0s`，源码注释提示“还有小问题，可能导致身份固化”。
+- 源码中仍保留 `detect_cache_`（只写不读）和 rosbag 模式下空 lambda 的 `sub_comp_`（死代码）；`otherCb` 已不再发布地面 / 合并 `location`，`location` 只在 `clusterCb` 内发布。
+- 无人机颜色迟滞缓存仍以 `KalmanFilterPlus*` 为 key（`air_color_cache_`），vector 扩容后指针可能失效。
 
-`pixelToField`：H_ground 透视 → map 像素 → 地图范围校验（±500px 容差）→ 掩码非黑点则切换 H_highland（高地层）→ mapToField 归一化到 28×15。
+### 3.4 display_panel（`display_panel.cpp` 310 行）
 
-**关键事实**：
-- 掩码判定 `pixel != Vec3b(0,0,0)`：任何非黑像素（含红色掩码绘制区）都触发高地变换 —— 依赖掩码图设计约定，需现场验证 ✨🟢
-- `map_is_portrait` 分支（mapToField）公式需与标定脚本 cross-check
-- config 路径 `perspective_calib.json` 与 lab 版 `perspective_calib_lab.json` 并存但**无场景切换机制**（detect 恒读前者）✨🟡
+- 以约 15fps 绘制场地底图，叠加 `location`（车辆）、`sentry_targets`、`ai_nav`；发布 `/map_view`。
+- 地图相对路径通过 `$HOME/rm_lidar_2027/RM_radar_Cpp_2027` 拼接（见 4.1）。
+- `sentry_decision` / `ai_decision` 停用后，`sentry_targets`、`ai_nav` 订阅仍存在但当前无发布者。
+
+### 3.5 judge_messager（`judge_messager.cpp` 248 行）
+
+- 150ms 循环：订阅 `location`（best_effort）→ 映射到 12 个槽位（对方 6 车 + 己方 6 车，坐标单位 cm）→ 打包 0x0305（48B）写入串口；另发 0x0301 子内容 `0x0233`（敌方 24B 坐标给己方哨兵）与 0x0301 子内容 `0x0121`（双倍易伤，`times=1`）。
+- 只写不读（无心跳 / 应答闭环）；`openSerial` 未真正使用 bps 参数（恒 B115200）；双倍易伤每 150ms 无条件发送，无去抖。
+
+### 3.6 registration（`registration_node.cpp` 615 行）
+
+- 订阅 `lidar_pcds`（launch 注入 `pointcloud_sub_topic: /lidar_pcds`，SensorDataQoS）；2s 定时器触发配准；10ms 定时器转发 TF `map→livox_frame`；发布 `/global_pcd_map`。
+- 初始位姿可由 `main_config.yaml` 的 `initial_pose`（红 / 蓝）或 `/initialpose` 提供；配准使用 Quatro 引导 + small_gicp 迭代，含跳变防护与失败重置逻辑。
+- 订阅回调和定时器回调对 `source_cloud_` 等成员的访问仍无互斥保护（沿用旧分析结论，未在本次复核）。
+
+### 3.7 hik_camera_node（`hik_camera_node.cpp` 397 行）
+
+- 海康 MVS 驱动：3072×2048 BayerRG8（60fps）→ BGR8 → 写共享内存 `/hik_camera`；可选发布 `image_raw`。
+- 共享内存头布局在写端（hik）与读端（detect）各自硬编码；写入顺序（先数据后帧号）是唯一同步机制。
+
+### 3.8 HomographyTransformer
+
+- `pixelToField`：H_ground 透视 → 地图范围校验 → 掩码非黑点切换 H_highland → 归一化到 28×15。
+- detect 当前固定使用 `configs/perspective_calib.json` 与 `data/maps/competition_2026/pfa_map_mask_2025.jpg`（不随 `scene` 切换）。
+
+### 3.9 停用节点
+
+- `sentry_decision`：0.5s 节流处理 `location` → 攻防判定 / 威胁评估 / 导航输出；依赖 `cost_map`（A* 未接线）、`sentry` 配置段（实际 main_config 不存在）等历史问题。当前 CMake 注释、源码不在仓库，相关问题随节点停用搁置。
+- `ai_decision`：哨兵模型推理（sentry_v1/v2 引擎），输出 `ai_nav` 与显示标记；当前停用。`main_config.yaml` 的 `ai.*` 配置段保留。
+- `detect_dart_test`：飞镖闸门检测的离线测试节点，已被 stage_dart 主链路取代并停用。
 
 ### 3.10 辅助资产
 
-- **scripts/**（calibrate_perspective / calibrate_pcd_to_map / calibrate_3d_to_2d / cost_map_editor / lidar_test_gff）：标定工具链，Python，与 `main_config_lab.yaml`（新场景配置）配套 —— 处于 lab 场景适配进行中
-- **bringup.sh**：rosbag 模式一键启动；硬编码 `LD_LIBRARY_PATH=/home/syh/TensorRT-10.13.2.6/lib`（部署耦合）
-- **model/**: 活动模型在 `model/TensorRT/`（car.engine 28MB / armor2_hku.engine / digit_hku.engine）；`model/model/` 为遗留目录（旧引擎+onnx+trt_load.log），无配置引用 —— 待清理候选 ✨🟢
-- **git 历史**：6 提交（e49c2df 首提 → ab242b5 nav decision）；工作区含未提交修改（lidar.cpp / main_config.yaml / registration_node.cpp）+ 大量未跟踪新文件（lab 场景 + 标定脚本 + judge_messager 新节点）
+- 模型：活动模型在 `model/TensorRT/`（car / armor2_hku / digit5 / dart_best）与 `model/ONNX/`；CMake 安装整个 `model` 目录。`dart_best.engine` / `dart_best.onnx` 已入库，训练权重 `dart_best.pt` 保留在本地未入库。
+- `bringup.sh`：一键启动脚本，仍包含已停用的 `sentry_decision` / `ai_decision`；`LD_LIBRARY_PATH` 硬编码 TensorRT 路径；`source install/setup.bash` 在 `cd` 到项目根目录之前执行。
+- `scripts/`：标定 / 测试工具链（Python）。
+- `source/`：地图与点云（`competition_2026` / `lab`）。
+- 文档：仓库仅保留 `README.md` 与本文；其余历史文档（DART 方案、弹道拟合、KNOWN_ISSUES、IMPROVEMENT_PLAN、WEB_UI、WEBUI_LEARNING_GUIDE）已从仓库移除，本地保留。
 
 ---
 
-## 四、问题清单（合并 KNOWN_ISSUES + 本次新增）
+## 四、问题与风险（2026-12-15 核对）
 
-> 状态：✅ 亲验 | 📋 源码推断。本次新增项标注 ✨。
+### 4.1 当前开放问题
 
-### 4.1 高优先级（部署/功能风险）
+| # | 问题 | 位置 | 级别 | 状态 |
+|---|------|------|:----:|------|
+| 1.1 | lidar 背景地图路径硬编码到另一项目，忽略 `lidar.background_map_path` | `src/hnurm_radar/src/lidar.cpp:367` | 🔴 | ✅ | 路径史山
+| 1.2 | display_panel 地图路径按 `$HOME/rm_lidar_2027/RM_radar_Cpp_2027` 拼接 | `src/hnurm_radar/src/display_panel.cpp:34` | 🔴 | ✅ |
+| 1.3 | `bringup.sh` 仍启动已停用的 `sentry_decision` / `ai_decision`；且 source install 在 cd 之前 | `bringup.sh:18-21,29-30` | 🟡 | ✅ |
+| 1.4 | detect 配置 / 标定 / 掩码依赖相对路径与硬编码，不给 `scene` 切换 | `detect.cpp:54-55,78-79` | 🟡 | ✅ |
+| 1.5 | detect 只填 `xyxy_box` / `label` / `is_dead` / `field_x/y`；`xywh_box`、`confidence`、`track_id` 未填；消息注释仍写 3 阶段 / ByteTrack | `detect.cpp:453-460`、`detect_result/msg/*.msg` | 🟡 | ✅ |
+| 1.6 | stage_dart 闸门状态只绘制 + 日志，不发布 ROS 话题，后续无法消费 | `detect.cpp:301-315,590-605` | 🟡 | ✅ |
+| 1.7 | radar 忽略 `D` 前缀与 `is_dead`（parseLabel unknown → 跳过） | `radar.cpp:364-376,404-410` | 🟡 | ✅ |
+| 1.8 | cameraMatch 时间窗 1s；源码注释提示可能导致身份固化 | `radar.cpp:196-224` | 🟡 | ✅ |
+| 1.9 | KF 噪声 Q/R 硬编码；`filter.process_noise/measurement_noise` 未被消费 | `radar.cpp:94-95`、`configs/detector_config.yaml` | 🟡 | ✅ |
+| 1.10 | Web UI 以 reliable 订阅 `detect_result` / `detect_view`，而 detect 用 sensor_data（best effort）发布，按 ROS2 QoS 规则不匹配 | `web_ui_node.py:548-577`、`detect.cpp:99,118-119` | 🟡 | 📋 |
+| 1.11 | detect MiniMap 用 `coords[i]` 配 `armors[i]`，无有效场地坐标的装甲会使后续标签错位 | `detect.cpp:559-568` | 🟡 | ✅ |
+| 1.12 | registration 订阅回调与定时器回调对 `source_cloud_` 等无锁并发访问 | `registration/src/registration_node.cpp` | 🟡 | 📋（沿用旧结论） |
+| 1.13 | infer.cu CUDA 调用无错误检查；`lidar_gpu` 内部有错误字符串检查但不覆盖全部调用 | `infer.cu` | 🟡 | ✅ |
+| 1.14 | judge_messager 每 150ms 无条件发双倍易伤 0x0301、只写不读、bps 参数未生效 | `judge_messager.cpp` | 🟡 | ✅ |
+| 1.15 | 无人机颜色缓存以 `KalmanFilterPlus*` 为 key，vector 扩容后失效 | `radar.cpp:349,485` | 🟢 | ✅ |
+| 1.16 | CMake 中 `CUDA_ARCHITECTURES "120"` 对 detect / lidar 硬编码 | `src/hnurm_radar/CMakeLists.txt:93,137` | 🟢 | ✅ |
+| 1.17 | `detector_config.yaml` 未消费字段：`stage_three_conf`、`tracker_path`、`life_time`、`filter.process_noise/measurement_noise`、`is_record/record_fps` | configs | 🟢 | ✅ |
+| 1.18 | `main_config.yaml` 未消费字段：`lidar.height_threshold`、`publish_projected`、`voxel_size`、`background_map_path`；`camera.exposure_time/gain/video_source/test_image` 未被 hik / detect 使用 | configs | 🟢 | ✅ |
+| 1.19 | `camera.mode` 的 `test` / `video` 分支未实现（非 hik / rosbag 一律订阅 `image`） | `detect.cpp:101-112` | 🟢 | ✅ |
+| 1.20 | radar 死代码：`detect_cache_` 只写不读；rosbag 模式下 `sub_comp_` 为空 lambda 订阅 | `radar.cpp` | 🟢 | ✅ |
+| 1.21 | lidar 聚类代码作者备注“有点小问题，后面再优化”，未做精度 / 实时性实测 | `lidar.cpp` / `lidar_gpu.cu` | 🟢 | 📋 |
+| 1.22 | tracker 参数待调（作者备注），SORT 参数未做赛道调优 | `tracker.cpp` | 🟢 | 📋 |
+| 1.23 | `display_panel` 保留 `sentry_targets` / `ai_nav` 订阅但无发布者 | `display_panel.cpp:52-58` | 🟢 | ✅ |
 
-| # | 问题 | 位置 | 状态 |
-|---|------|------|------|
-| 1.1 | radar_t.cpp 损坏副本（首行杂散 D，无法编译） | src/hnurm_radar/src/radar_t.cpp | ✅ **已于本次清理删除** |
-| 1.2 | lidar 背景地图路径硬编码机器绝对路径，忽略 config | lidar.cpp:284 | ✅ |
-| ✨1.9 | display_panel 地图路径拼接 `$HOME/rm_lidar_2027/...`，换机器即失效 | display_panel.cpp:34 | ✅ |
-| 1.3 | location 双路冗余发布：pcdCb/otherCb 各自发布完整合并消息，实测 20Hz（≈9.4+10Hz）；消息内无重复，非功能故障，严重度中/低 | radar.cpp:599,707 | ✅ |
-| 1.4 | DBSCAN 参数段 `lidar:` 在 detector_config.yaml 不存在，恒默认 0.15/7 | radar.cpp:255-256 | ✅ |
-| 1.6 | detect 配置相对路径依赖 CWD；mask 路径硬编码不随 scene 切换 | detect.cpp:47,67 | ✅ |
-| 1.7 | lidar 背景减除阈值 0.20 硬编码（README 写 0.15） | lidar.cpp:283 | ✅ |
-| 1.8 | CUDA 调用零错误检查（infer 层静默 UB） | infer.cu 全篇 | ✅ |
+### 4.2 已解决 / 不再适用（相对 2026-08-03 初版）
 
-### 4.2 中优先级（逻辑/健壮性）
-
-| # | 问题 | 位置 | 状态 |
-|---|------|------|------|
-| 2.1 | tracker 的 SimpleKalmanFilter.predict 死代码 | tracker.cpp:42 | ✅ |
-| 2.2 | display 找 "ATTACK"/"PATH" vs sentry 发 "DEF"/"ATK"，路径线永不绘制 | display_panel.cpp:181-187 | ✅ |
-| 2.3 | CostMap A* 未接线 | sentry_decision.cpp:33 | ✅ |
-| 2.4 | judge_messager 无接收闭环 + 双倍易伤无条件发送 | judge_messager.cpp:196-204 | ✅ |
-| 2.5 | 丢弃模型颜色，BGR 差分重判 | detect.cpp:402-409 | ✅ |
-| 2.6 | KF 噪声不可配（Q=50/R=0.1 硬编码） | radar.cpp:88-89 | ✅ |
-| 2.7 | registration 数据竞争（无锁）+ 连续失败自动 reset | registration_node.cpp | ✅ |
-| 2.8 | 无人机颜色缓存以指针为 key，vector 扩容失效 | radar.cpp:314,448 | ✅ |
-| 2.9 | has_updated 复位时机失真 | radar.cpp:497 | ✅ |
-| 2.10 | cameraMatch 时间窗 1s 偏宽 | radar.cpp:171 | ✅ |
-| ✨2.13 | 1.3 复核修正：location 双路冗余发布（20Hz）为性能/整洁项，非功能故障；otherCb 发布的地面数据为未 predict 快照 | radar.cpp:599,707 | ✅ |
-| ✨2.11 | MiniMap 绘制索引错位：`coords[i]`（仅有效装甲）与 `armors[i]`（全部）不一一对应，存在无效 armor 时坐标标签错配 | detect.cpp:485-495 | ✅ |
-| ✨2.12 | Stage2 解析循环无 empty 检查：car_roi 为空时 scale3 除零 + 读取残留 host buffer | infer.cu:249-253 | ✅ |
-
-### 4.3 低优先级（性能/整洁/防御）
-
-| # | 问题 | 位置 | 状态 |
-|---|------|------|------|
-| 3.1 | Stage1 CPU resize + letterbox 纯拷贝 | infer.cu:189-190 | ✅ |
-| 3.2 | Stage2 伪批量 + Stage3 逐板同步 | infer.cu:233-243,287 | ✅ |
-| 3.3 | Stage3 scratch 显存 192² 实际 64²（9 倍浪费） | infer.cu:172-174 | ✅ |
-| 3.4 | shm 布局双处硬编码，无公共头/原子 | hik 397 / detect 159 | ✅ |
-| 3.5 | OpenCV GUI 依赖桌面环境 | display/detect | 📋 |
-| 3.6 | decode_queue 无界积压 | detect.cpp:590 | ✅ |
-| 3.7 | 魔法数字（场地边界/死区/label 映射）散落 | 多处 | ✅ |
-| ✨3.8 | `detect_cache_` 只写不读死代码 | radar.cpp:296-301 | ✅ |
-| ✨3.9 | radar rosbag 模式空回调订阅压缩图 | radar.cpp:272-276 | ✅ |
-| ✨3.10 | TF 未就绪时 r2f_=Identity 照常发布伪坐标 | radar.cpp:390-392 | ✅ |
-| ✨3.11 | `std_map_rel[0]` 空串 UB | display_panel.cpp:31 | ✅ |
-| ✨3.12 | judge_messager 忽略 bps 参数恒 115200 | judge_messager.cpp:148 | ✅ |
-| ✨3.13 | cost_map.h 注释与实现分辨率矛盾（28×15 vs 56×30） | cost_map.h:7-9 | ✅ |
-| ✨3.14 | 标定文件无场景切换机制（perspective_calib vs _lab） | detect.cpp:66 | ✅ |
-| ✨3.15 | `model/model/` 遗留目录（旧引擎/onnx/日志）无引用 | model/model/ | ✅ |
-| ✨3.16 | bringup.sh 硬编码 TensorRT 路径 | bringup.sh:15 | ✅ |
-
-### 4.4 复核修正（相对 KNOWN_ISSUES 的更新）
-
-- KNOWN_ISSUES 1.1（radar_t.cpp）→ **已修复（删除）**，且 git 未跟踪，无历史负担
-- KNOWN_ISSUES 3.8「label[0] 越界」→ 复核确认上游 `label.size()<2` 过滤（detect.cpp:375, radar.cpp:369），不触发；但 **2.11 的 coords/armors 错位才是真实显示 bug**
-- KNOWN_ISSUES 2.7「doFirstRegistration_ 置真后位姿冻结」→ 复核：冻结不成立，置真后每次仍以 pre_result_ 为初值迭代 ICP（registration_node.cpp:497-508），位姿持续更新；但「2s 一次」的更新频率 + 无锁是真实问题
-- KNOWN_ISSUES 1.2 补充：**display_panel.cpp:34 存在同类硬编码**（README 文档之外的新发现）
-- **1.3 复核修正（2026-08-03 实测）**：「双份空中目标」不成立——单条 location 消息内每个目标仅一份；实测 20Hz = target_pointcloud(~9.4Hz) + livox/lidar_other(~10Hz) 两路各自发布完整合并消息所致，属冗余发送而非数据错误，严重度由高降为中/低（见 4.2 ✨2.13）
+- tracker 的 `SimpleKalmanFilter` 预测死代码 → 已重写为 SORT（7 维 Kalman + 匈牙利匹配），`predict` 每帧调用。
+- 丢弃 Stage2 模型颜色、改用 BGR 差分 → 已改为直接使用模型颜色 `D/R/B`。
+- `location` 由 `clusterCb` / `otherCb` 双路发布（~20Hz）→ `otherCb` 不再发布，仅 `clusterCb` 发布。
+- DBSCAN 参数段缺失 → `cluster_eps` / `cluster_min_samples` 迁到 `main_config.yaml` 的 `lidar` 段，由 lidar 读取。
+- lidar 背景减除阈值硬编码 0.20 → 改为读取 `lidar.background_threshold`。
+- `radar_t.cpp` 损坏副本、`model/model/` 遗留目录、旧模型文件等清理项已在历史中处理。
+- `sentry_decision` 相关（cost_map A* 未接线、display 标签不匹配、sentry 配置段缺失）随节点停用不再适用。
 
 ---
 
-## 五、清理记录（本次执行）
+## 五、改进建议
 
-| 项 | 操作 | 理由 |
-|----|------|------|
-| `src/hnurm_radar/src/radar_t.cpp` | 删除 | 首行损坏、未编译、git 未跟踪的死副本 |
-| `src/hnurm_radar/src/a` | 删除 | 82 行 DBSCAN 类碎片（误重定向产物），未编译未跟踪 |
-| `scripts/__pycache__/` | 删除 + .gitignore 补充 | Python 缓存污染 |
-| `background0.pcd`（项目根） | 删除 | lidar_test_gff.py 的再生成输出物 |
-| `map_2d_cropped.png`（项目根） | 删除 | 与 `source/maps/lab/` 完全重复（md5 一致） |
-| `.gitignore` | 追加 `__pycache__/` `*.pyc` | 防复发 |
+**部署前必须处理**
+1. 消除机器硬编码路径：lidar 背景地图（1.1）、display_panel 地图（1.2）、detect 标定 / 掩码（1.4）；把 `lidar.background_map_path` 真正接上。
+2. 修正 `bringup.sh`：去掉已停用节点命令，调整 `source install/setup.bash` 与 `cd` 顺序（1.3）。
+3. 发布前确认 `debug_coordinate_publish: false`。
+4. 确认本机 GPU 架构与 `CUDA_ARCHITECTURES` 一致（1.16）。
 
-**保留但需注意**：git 状态中的 `D car_full.log / car_layers.json / car_precision.json / car_profile.json`（已删除的旧 profiling 输出）、`D hnurm_radr_node.cpp`（已被新架构取代）、未跟踪的 lab 场景文件与 judge_messager.cpp（新工作，待提交）。
+**稳定性 / 接口**
+5. Web UI 的 `detect_result` / `detect_view` 订阅改为与发布端一致的 best effort，或把 detect 发布端改为 reliable（1.10）。
+6. detect_result 补填 `track_id` / `confidence` / `xywh_box` 或精简消息定义（1.5）。
+7. 如需反导预警：把 stage_dart 闸门状态接入消息 / 话题，并让 radar 使用 `is_dead` / `D` 标签（1.6、1.7）。
+8. registration 加锁（1.12）；infer.cu 加 CUDA 错误检查宏（1.13）。
 
----
-
-## 六、改进路线建议（按收益排序）
-
-### P0 — 部署前必须（比赛就绪）
-1. **消除全部机器硬编码路径**（1.2 / 1.9 / 3.16）：config 统一 + `resolve_path()`（detector_config.yaml 注释声称有但从未实现）
-2. **`debug_coordinate_publish` 设为 false 的发布前检查**（README 已强调，建议加启动断言）
-3. ~~无人机双发布修复（1.3）~~ → 已复核降级：非功能故障，移至 P2（见 4.2 ✨2.13）
-
-### P1 — 稳定性
-4. CUDA 错误检查宏（1.8）
-5. registration 配准加锁（2.7）
-6. Stage2 空 ROI 防御（2.12）+ MiniMap 索引修复（2.11）
-7. TF 就绪前拒绝发布（3.10）
-
-### P2 — 数据质量
-8. KF 噪声参数化（2.6）；DBSCAN 参数段补齐（1.4）
-9. 颜色判定引入模型输出加权（2.5）
-10. judge_messager 接收闭环（2.4，参照 Python 版 referee_receiver）
-11. location 发布收敛单路（1.3 / ✨2.13）—— 双路 20Hz 冗余改为单路发布（otherCb 仅维护无人机 KF）
-
-### P3 — 性能
-11. Stage1 warp-affine 单 kernel 全 GPU（3.1）；Stage2/3 动态 batch（3.2）
-12. Stage3 scratch 尺寸修正（3.3）
-
-### P4 — 架构整洁
-13. shm 公共布局头 + 原子帧号（3.4）
-14. 场景化配置接线（sentry 段 / 标定文件切换）（3.14）
-15. 删除 `model/model/` 遗留目录与死代码（3.8/3.15）
+**数据质量 / 整洁**
+9. KF 噪声参数化（1.9）；cameraMatch 时间窗与身份固化问题（1.8）。
+10. 清理未消费配置字段（1.17、1.18）、死代码（1.20）、MiniMap 索引错位（1.11）。
+11. lidar 聚类与 tracker 参数按实测数据调优（1.21、1.22）。
 
 ---
 
-## 七、死代码/冗余代码清单（2026-08-03 grep 全量核查）
-
-> 判定标准：全 src/ 范围内无调用者/无消费方。标注 ✂️ = 可安全删除（行为不变）。
-
-### 7.1 完全死代码（无任何调用/消费）✂️
-
-| # | 位置 | 说明 |
-|---|------|------|
-| ~~D1~~ | ~~tracker.cpp:42 `SimpleKalmanFilter::predict`~~ | ✅ **已删（2026-08-03）**，连同 F_ 成员（仅 predict 使用） |
-| ~~D2~~ | ~~tracker.cpp:162 `stableLabel`~~ | ✅ **已删（2026-08-03）** |
-| ~~D3~~ | ~~tracker.cpp:234 `ObjectTracker::reset`~~ | ✅ **已删（2026-08-03）** |
-| D4 | radar.cpp:296-301 `detect_cache_` + `detect_cache_mutex_` | 只写不读（emplace/pop 无消费），detectCb 已直接 cameraMatch |
-| D5 | radar.cpp:272-276 `sub_comp_` | rosbag 模式空 lambda 订阅，无实际用途 |
-| ~~D6~~ | ~~infer.cu:95,114 `preprocess_on_gpu` / `preprocess_classify_on_gpu`（非 _ex 版）~~ | ✅ **已删（2026-08-03）**，连同 preprocess.cuh 声明 |
-| ~~D7~~ | ~~infer.hpp:47-48 `getLastCarTime`/`getLastArmorTime`；:44 `getLastTotalTime`~~ | ✅ **已删（2026-08-03）**，连同 `last_total_time_` 成员与 infer() 内计时 |
-| ~~D8~~ | ~~sentry_decision.cpp:62 `zcx(Zone)`~~ | ✅ **已删（2026-08-03）** |
-| ~~D9~~ | ~~sentry_decision.cpp:131-132 `atk_en`/`cen_en`~~ | ✅ **已删（2026-08-03）** |
-| ~~D10~~ | ~~cost_map.h `pathLength`/`navPoint`/`at` 整套 A*~~ | ✅ **已删（2026-08-03）**，cost_map.h 现仅保留网格数据 + load/loadDefault |
-| D11 | registration_node.cpp:169 `generate_initial_guesses` | 唯一调用被注释（:145） |
-| D12 | hik_camera_node.cpp:156,382 `n_payload_size_` | 仅写入+日志，无消费 |
-| D13 | display_panel.cpp:126-127 id 600-699 / 1600-1699 分支 | 无任何生产方（radar 只发 6/106） |
-| D14 | display_panel.cpp:181-194 PATH/ATTACK 路径线 | 标签不匹配（sentry 发 DEF/ATK），永不触发，同 2.2 |
-| D15 | detect_result EkfDiagnostics.msg / EkfDiagnosticsArray.msg | C++ 无生产方（Python 版遗留） |
-| D16 | DetectResult.msg `xywh_box` | 无节点填充（detect 只填 xyxy_box） |
-| D17 | registration 大段注释代码 | :145, :173-180, :420-426, :481-491, :509-533, :597-611 等（guesses_ 多猜测方案） |
-| D18 | pcdCb 与 otherCb 地面发布块重复 | radar.cpp:559-597 与 :670-705，best_per_cid 去重+发布逻辑整段重复（~35 行）——重构候选（抽 `publishGround(lm)`），非直接删除 |
-| D19 | `InferArmor::valid_field` | infer.hpp:16 只写不读（detect.cpp:306 置 true，无消费者） |
-| D20 | registration `guesses_` / `source_tree_` 成员 | registration_node.hpp:110,126，仅被注释代码引用（:145, :433） |
-| D21 | detect.cpp 无用 include | `<atomic>` `<fstream>` `<cstring>` `<memory>` 零使用 |
-| D22 | tracker `label_stable` 机制 | 仅 tracker.cpp 内部写（label 恒为 "car"），全项目无读者 |
-
-### 7.2 死配置字段（声明但零消费）✂️
-
-| 字段 | 文件 | 证据 |
-|------|------|------|
-| `stage_three_conf` | detector_config.yaml | src 内 0 引用 |
-| `tracker_path`（botsort.yaml） | detector_config.yaml | 0 引用（detect 用 ObjectTracker） |
-| `life_time` | detector_config.yaml | 0 引用 |
-| `filter.process_noise / measurement_noise` | detector_config.yaml | 6/4 命中仅为 tracker 参数名，config 无消费 |
-| `is_record / record_fps` | detector_config.yaml | 0 引用 |
-| `lidar.height_threshold` | main_config.yaml | 0 引用 |
-| `lidar.publish_projected` | main_config.yaml | 0 引用 |
-| `lidar.voxel_size` | main_config.yaml | 0 引用（loadMap 硬编码 0.1f） |
-| `lidar.background_map_path` | main_config.yaml | 0 引用（lidar.cpp:284 硬编码路径） |
-| `camera.exposure_time / gain` | main_config.yaml | hik 节点用自身 declare_parameter 默认值，无 launch 注入 |
-| `camera.video_source / test_image` | main_config.yaml | src 内 0 引用 |
-
-### 7.3 冗余文件资产（无引用）✂️
-
-| # | 路径 | 说明 | 状态 |
-|---|------|------|------|
-| R1 | model/model/ 整个目录 | 旧引擎 + onnx + trt_load.log + best.engine.bak(0B)，配置无引用 | ✅ **已删（2026-08-03）**，回收 ~125MB |
-| R2 | model/TensorRT/best.engine、armor2_nms.engine、armor_digit.engine | 旧版引擎，config 只引用 car/armor2_hku/digit_hku | ✅ **已删（2026-08-03）**，回收 ~25MB |
-| R3 | model/ONNX/armor_yolo.onnx、armor_yolo_simpl.onnx、RM2025.onnx | 5/13-5/16 旧实验模型，无对应引擎 | ✅ **已删（2026-08-03）**，回收 ~134MB |
-| R4 | model/ONNX/classify.onnx（44.7MB） | digit_hku.engine 的唯一可疑源（5/13，尺寸存疑） | ⚠️ **保守保留**——无法确认 digit 源，建议确认后定去留 |
-| — | model/TensorRT/car_nms.onnx + armor2_hku.onnx + ONNX/car.onnx | 活跃引擎源链（mtime 验证：car.onnx→car_nms.onnx→car.engine 5/31 同链） | ✅ 保留 |
-
-> 删除依据（2026-08-03）：mtime 谱系分析——活跃引擎均 5/31 导出，car.onnx(5/31 18:19)→car_nms.onnx(18:28)→car.engine(18:34) 同链、armor2_hku.onnx(19:01)→engine(19:07) 同链；5/13-5/22 文件均为旧实验。点云/地图文件按用户指示暂不处理。
-
-### 7.4 半死/降级（需决策，勿直接删）
-
-- **camera.mode "test"/"video"**：分支存在但无图像源生产（video_source/test_image 不消费），实际不可用；除非有外部 /image 发布者
-- tracker 的 `label`/`label_stable` 机制：实际 label 恒为 "car"，label 相关逻辑已列 D2/D22，删除后 `label` 字段仅供调试保留
-
-### 7.5 删除建议
-
-7.1（D1-D17）+ 7.2 + 7.3 全部可安全删除，行为不变。建议：先提交当前未提交改动（lab 场景等）→ 再开一次 "dead code removal" 提交。7.4 需按产品决策。
+## 六、2026-12-15 变更记录
+两个月没提交了先把传统部分一块push了（）
+- **stage_dart 飞镖闸门检测**：`InferEngine` 新增第 4 阶段（`model/TensorRT/dart_best.engine`，YOLO11n，内嵌 NMS），detect 取最高置信框作为 `gate_closed` / `gate_partial` / `gate_open` 状态，绘制到 `detect_view` 并打印耗时 / 状态日志。
+- **视觉追踪 / 身份**：tracker 重写为 SORT（图像域 7 维 Kalman + IoU 匈牙利）；`armor_conf`、`car_index` 写入 `InferArmor`；颜色改用 Stage2 输出；身份历史 3 帧；新增 `is_dead` 与 `D+数字` 标签；同帧同 label 去重；帧队列携带图像时间戳。
+- **消息接口**：`Robots.msg` 增加 `std_msgs/Header`；`DetectResult.msg` 增加 `bool is_dead` 且 `label` 语义更新；`detect_result` 增加 `std_msgs` 依赖。
+- **lidar GPU 管线**：新增 `lidar_gpu.hpp` / `lidar_gpu.cu`；GPU 完成距离过滤 / TF / 分区 / 背景体素减除；聚类从 radar 迁入 lidar；新增 `lidar_clusters` 话题（map 系质心，intensity=簇点数，源点云时间戳）；TF 缺失时降级发布 `lidar_pcds`；`publishRawLoop` 100Hz→10Hz；显示话题改 best effort；`background_threshold` 改读配置并新增 `cluster_eps` / `cluster_min_samples`。
+- **radar**：移除地面 DBSCAN，改订阅 `lidar_clusters`；KF 按真实 dt 每帧重建 F/Q（dt 钳制 0.02~0.5s）；history 记录源时间戳 / 接收时间，优先用源时间戳匹配；同 cid 去重改为后写覆盖；`otherCb` 不再发布 `location`。
+- **Web UI**：`target_pointcloud`、`livox/lidar_other` 订阅改 best effort（`target_pointcloud` 发布端本身为 best effort，避免 QoS mismatch；`livox/lidar_other` 发布端 reliable，订阅端 best effort 兼容）。
+- **节点清理**：CMake 停用 `detect_dart_test`、`sentry_decision`、`ai_decision`，源码删除（本地 `tmp/` 有副本）；install 列表同步收缩。
+- **模型**：新增 `model/TensorRT/dart_best.engine` 与 `model/ONNX/dart_best.onnx`（`.pt` 未入库）。
 
 ---
 
-## 附：文件清单（清理后）
+## 附：文件清单（当前）
 
-```
+```text
 RM_radar_Cpp_2027/
-├── bringup.sh / README.md / .gitignore
-├── configs/            # main_config(.yaml/_lab) detector converter(+_rosbag) perspective_calib(.json/_lab)
-├── docs/               # KNOWN_ISSUES.md / PROJECT_ANALYSIS.md(本文件)
-├── model/              # TensorRT/(3引擎) ONNX/ model/(遗留待删)
-├── scripts/            # 5 个标定/测试脚本
-├── source/             # maps/{competition_2026,lab} pointclouds/{background,registration}
+├── README.md / docs/PROJECT_ANALYSIS.md
+├── bringup.sh / .gitignore
+├── configs/            # main_config.yaml、detector_config.yaml、converter_config*.yaml、perspective_calib*.json 等
+├── model/              # TensorRT/(car, armor2_hku, digit5, dart_best) ONNX/...
+├── scripts/            # 标定 / 测试脚本
+├── source/             # maps/{competition_2026,lab}、pointclouds/{background,registration}
 ├── src/
-│   ├── hnurm_radar/    # 8 节点 + include/ (infer/tracker/cost_map/Homography/tensorrt/preprocess)
+│   ├── hnurm_radar/    # detect / lidar / radar / hik_camera_node / display_panel / judge_messager
+│   │   └── include/hnurm_radar/（infer、tracker、lidar_gpu、HomographyTransformer 等）
 │   ├── registration/   # small_gicp + Quatro 配准
-│   ├── detect_result/  # 5 自定义 msg
-│   ├── livox_ros_driver2/ + Livox-SDK2/ + Quatro/
+│   ├── detect_result/  # 自定义消息（Robots、DetectResult、Locations、Location 等）
+│   ├── radar_web_ui/   # 调试 Web UI
+│   └── livox_ros_driver2/ + Livox-SDK2/ + Quatro/
 └── log/ build/ install/  # gitignored
 ```
