@@ -3,6 +3,8 @@ path:
   stage_one_path:  "model/TensorRT/car.engine"
   stage_two_path: "model/TensorRT/armor2_hku.engine"
   stage_three_path: "model/TensorRT/digit5.engine"
+  # stage_dart: 飞镖闸门状态(YOLO11n, 640x640, 内嵌 NMS 输出 [1,300,6], BGR 输入)
+  stage_dart_path: "model/TensorRT/dart_best.engine"
   tracker_path: "configs/botsort.yaml"
 
 
@@ -11,6 +13,9 @@ params:
   stage_one_conf: 0.57
   stage_two_conf: 0.5
   stage_three_conf: 0.5
+  # ---- stage_dart 飞镖闸门 ----
+  stage_dart_conf: 0.40               # 闸门检测置信度阈值（NMS 已在模型内完成）
+  stage_dart_labels: ["gate_closed","gate_partial","gate_open"]   # 类别 0/1/2 的显示名
   life_time: 90                       # 生命周期
   
 

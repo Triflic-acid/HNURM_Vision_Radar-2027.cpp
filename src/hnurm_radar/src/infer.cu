@@ -140,26 +140,91 @@ void preprocess_classify_on_gpu_ex(const cv::Mat& cpu_frame, float* d_input, int
 InferEngine::InferEngine(const std::string& stage1_path,
                          const std::string& stage2_path,
                          const std::string& stage3_path,
+                         const std::string& stage_dart_path,
                          float conf_car, float conf_armor,
-                         const std::vector<std::string>& labels)
-    : conf_car_(conf_car), conf_armor_(conf_armor), labels_(labels) {
+                         const std::vector<std::string>& labels,
+                         float conf_dart,
+                         const std::vector<std::string>& dart_labels)
+    : conf_car_(conf_car), conf_armor_(conf_armor), conf_dart_(conf_dart),
+      labels_(labels), dart_labels_(dart_labels) {
     runtime_ = nvinfer1::createInferRuntime(gLogger);
     engine_car_   = createEngineInfo(runtime_, stage1_path);
     engine_armor_ = createEngineInfo(runtime_, stage2_path);
     engine_digit_ = createEngineInfo(runtime_, stage3_path);
+    engine_dart_  = createEngineInfo(runtime_, stage_dart_path);
 
     cudaStreamCreate(&stream_);
     cudaMalloc(&d_scratch_car_, 1280 * 1280 * 3);
     cudaMalloc(&d_scratch_armor_, 192 * 192 * 3);
     cudaMalloc(&d_scratch_digit_, 192 * 192 * 3);
+    cudaMalloc(&d_scratch_dart_, 640 * 640 * 3);
 }
 
 InferEngine::~InferEngine() {
     if (d_scratch_car_)  cudaFree(d_scratch_car_);
     if (d_scratch_armor_) cudaFree(d_scratch_armor_);
     if (d_scratch_digit_) cudaFree(d_scratch_digit_);
+    if (d_scratch_dart_)  cudaFree(d_scratch_dart_);
     if (stream_) cudaStreamDestroy(stream_);
     delete runtime_;
+}
+
+// stage_dart：整帧 letterbox → TRT → 解析内嵌 NMS 的输出 [1,300,6] → dart_dets_（原图坐标）
+// 预处理与 stage1 一致（BGR 直通）；NMS 在模型内完成，这里只做阈值过滤 + 反 letterbox
+void InferEngine::runDartStage(const cv::Mat& frame) {
+    dart_dets_.clear();
+
+    const int in_w = engine_dart_.inputW;
+    const int in_h = engine_dart_.inputH;
+    const int orig_w = frame.cols;
+    const int orig_h = frame.rows;
+    if (in_w <= 0 || in_h <= 0 || orig_w <= 0 || orig_h <= 0) return;
+    if (engine_dart_.outDim2 != 6) {
+        std::cerr << "[dart] 输出应为 [1,N,6](内嵌 NMS)，实际 " << engine_dart_.outDim1
+                  << "x" << engine_dart_.outDim2 << "，请用 nms=True 重新导出模型" << std::endl;
+        return;
+    }
+
+    // letterbox 参数（与 preprocess kernel 内公式保持一致）
+    const float lscale = std::min(static_cast<float>(in_w) / orig_w, static_cast<float>(in_h) / orig_h);
+    const int new_w = static_cast<int>(orig_w * lscale);
+    const int new_h = static_cast<int>(orig_h * lscale);
+    const int dw = (in_w - new_w) / 2;
+    const int dh = (in_h - new_h) / 2;
+
+    auto t_start = std::chrono::steady_clock::now();
+    preprocess_on_gpu_ex(frame, static_cast<float*>(engine_dart_.d_input), in_w, in_h,
+                         stream_, d_scratch_dart_);
+    engine_dart_.context->enqueueV3(stream_);
+    cudaMemcpyAsync(engine_dart_.hostOutput.data(), engine_dart_.d_output,
+                    engine_dart_.outputSize, cudaMemcpyDeviceToHost, stream_);
+    cudaStreamSynchronize(stream_);
+
+    // [1,N,6]: x1,y1,x2,y2,conf,cls（输入坐标系）
+    for (int i = 0; i < engine_dart_.outDim1; ++i) {
+        const float* det = engine_dart_.hostOutput.data() + i * engine_dart_.outDim2;
+        const float conf = det[4];
+        if (conf < conf_dart_) continue;
+        const int cls = static_cast<int>(det[5]);
+
+        const float x1 = std::clamp((det[0] - dw) / lscale, 0.0f, static_cast<float>(orig_w - 1));
+        const float y1 = std::clamp((det[1] - dh) / lscale, 0.0f, static_cast<float>(orig_h - 1));
+        const float x2 = std::clamp((det[2] - dw) / lscale, 0.0f, static_cast<float>(orig_w - 1));
+        const float y2 = std::clamp((det[3] - dh) / lscale, 0.0f, static_cast<float>(orig_h - 1));
+        if (x2 - x1 < 2.0f || y2 - y1 < 2.0f) continue;
+
+        InferDart d;
+        d.abs_rect = cv::Rect(cv::Point(static_cast<int>(x1), static_cast<int>(y1)),
+                              cv::Point(static_cast<int>(x2), static_cast<int>(y2)));
+        d.class_id = cls;
+        d.label = (cls >= 0 && cls < static_cast<int>(dart_labels_.size()))
+                      ? dart_labels_[cls]
+                      : std::to_string(cls);
+        d.conf = conf;
+        dart_dets_.push_back(d);
+    }
+    last_dart_total_time_ =
+        std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t_start).count();
 }
 
 std::vector<InferArmor> InferEngine::infer(const cv::Mat& frame) {
@@ -178,9 +243,11 @@ std::vector<InferArmor> InferEngine::infer(const cv::Mat& frame) {
         if (d_scratch_car_)  cudaFree(d_scratch_car_);
         if (d_scratch_armor_) cudaFree(d_scratch_armor_);
         if (d_scratch_digit_) cudaFree(d_scratch_digit_);
+        if (d_scratch_dart_)  cudaFree(d_scratch_dart_);
         cudaMalloc(&d_scratch_car_, need);
         cudaMalloc(&d_scratch_armor_, need);
         cudaMalloc(&d_scratch_digit_, need);
+        cudaMalloc(&d_scratch_dart_, need);
         scratch_cap_ = need;
     }
 
@@ -210,11 +277,16 @@ std::vector<InferArmor> InferEngine::infer(const cv::Mat& frame) {
         car_bottom_pts_.emplace_back((x1 + x2) / 2.0f, y2);
     }
     auto t_car_post_end = std::chrono::steady_clock::now();
-
+    
+    
     // 记录阶段1耗时
     last_car_preprocess_time_  = std::chrono::duration<float, std::milli>(t_car_pre_end - t_car_pre_start).count();
     last_car_infer_time_       = std::chrono::duration<float, std::milli>(t_car_infer_end - t_car_infer_start).count();
     last_car_postprocess_time_ = std::chrono::duration<float, std::milli>(t_car_post_end - t_car_infer_end).count();
+
+
+    // ========= 阶段D：飞镖闸门检测(stage_dart，整帧 letterbox) =========
+    runDartStage(frame);
 
     // ========= 阶段2+3：装甲板检测 + 数字分类 =========
     // 对齐 T-DT: ROI 一律从原图裁剪(保留最高分辨率), Stage2/3 预处理自带 letterbox
@@ -310,6 +382,8 @@ std::vector<InferArmor> InferEngine::infer(const cv::Mat& frame) {
                                    a_rect_crop.height);
             ar.label = final_label;
             ar.conf = probs[max_idx];
+            ar.armor_conf = conf;
+            ar.car_index = static_cast<int>(i);   // 归属由 ROI 枚举确定：本装甲板取自第 i 辆车
             ar.car_bottom_x = car_bottom_x;
             ar.car_bottom_y = car_bottom_y;
             armors.push_back(ar);

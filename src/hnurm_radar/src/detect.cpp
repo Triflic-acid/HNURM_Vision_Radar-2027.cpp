@@ -1,6 +1,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <std_msgs/msg/header.hpp>
 #include <cv_bridge/cv_bridge.h>
 #include <detect_result/msg/robots.hpp>
 #include <detect_result/msg/detect_result.hpp>
@@ -21,6 +22,7 @@
 #include <iostream>
 #include <memory>
 #include <cstring>
+#include <cmath>
 #include <atomic>
 
 #include <sys/mman.h>
@@ -38,6 +40,11 @@ class DetectorNode : public rclcpp::Node {
         cv::Mat frame;
         std::vector<InferArmor> armors;
         std::vector<std::pair<float, float>> coords;
+        std::vector<InferDart> darts;   // stage_dart 飞镖闸门检测结果
+    };
+    struct FrameItem {
+        cv::Mat frame;
+        rclcpp::Time stamp;  // 图像帧时间戳（来自输入消息 header）
     };
 
 public:
@@ -53,14 +60,19 @@ public:
         std::string stage1_path = det_cfg["path"]["stage_one_path"].as<std::string>();
         std::string stage2_path = det_cfg["path"]["stage_two_path"].as<std::string>();
         std::string stage3_path = det_cfg["path"]["stage_three_path"].as<std::string>();
-
+        std::string stage_dart_path = det_cfg["path"]["stage_dart_path"].as<std::string>();
+        
         conf_car_   = det_cfg["params"]["stage_one_conf"].as<float>();
         conf_armor_ = det_cfg["params"]["stage_two_conf"].as<float>();
         labels_ = det_cfg["params"]["labels"].as<std::vector<std::string>>();
+        conf_dart_ = det_cfg["params"]["stage_dart_conf"].as<float>();
+        dart_labels_ = det_cfg["params"]["stage_dart_labels"].as<std::vector<std::string>>();
 
         // 初始化推理引擎
         infer_engine_ = std::make_unique<InferEngine>(stage1_path, stage2_path, stage3_path,
-                                                      conf_car_, conf_armor_, labels_);
+                                                      stage_dart_path,
+                                                      conf_car_, conf_armor_, labels_,
+                                                      conf_dart_, dart_labels_);
 
         // 透视变换
         std::string calib_json = "configs/perspective_calib.json";
@@ -203,7 +215,7 @@ private:
 
                     {
                         std::lock_guard<std::mutex> lock(process_mutex_);
-                        process_queue_.push_back(std::move(cloned));
+                        process_queue_.push_back(FrameItem{std::move(cloned), this->now()});
                     }
                     process_cv_.notify_one();
 
@@ -215,6 +227,7 @@ private:
         }
     }
 
+    
     // ---------- 回调函数（非 hik 模式）----------
     void compressed_callback(const sensor_msgs::msg::CompressedImage::SharedPtr msg) {
         {
@@ -228,7 +241,7 @@ private:
         cv::Mat frame = cv_bridge::toCvCopy(msg, "bgr8")->image;
         if (!frame.empty()) {
             std::lock_guard<std::mutex> lock(process_mutex_);
-            process_queue_.push_back(std::move(frame));
+            process_queue_.push_back(FrameItem{std::move(frame), rclcpp::Time(msg->header.stamp)});
             process_cv_.notify_one();
         }
     }
@@ -243,10 +256,11 @@ private:
             decode_queue_.pop_front();
             lock.unlock();
 
+            const rclcpp::Time stamp(msg->header.stamp);
             cv::Mat frame = cv::imdecode(cv::Mat(msg->data), cv::IMREAD_COLOR);
             if (!frame.empty()) {
                 std::lock_guard<std::mutex> plock(process_mutex_);
-                process_queue_.push_back(std::move(frame));
+                process_queue_.push_back(FrameItem{std::move(frame), stamp});
                 process_cv_.notify_one();
             }
         }
@@ -255,7 +269,7 @@ private:
     // ---------- 主处理线程 ----------
     void process_loop() {
         while (rclcpp::ok() && !stop_process_) {
-            cv::Mat frame;
+            FrameItem item;
             {
                 std::unique_lock<std::mutex> lock(process_mutex_);
                 // 先检查队列是否有帧
@@ -267,15 +281,15 @@ private:
                     continue;
                 }
                 // 取最新帧，丢弃积压的旧帧
-                frame = std::move(process_queue_.back());
+                item = std::move(process_queue_.back());
                 process_queue_.clear();
             }
-            process_frame(frame);
+            process_frame(item.frame, item.stamp);
         }
     }
 
     // ---------- 核心处理 ----------
-    void process_frame(cv::Mat frame) {
+    void process_frame(cv::Mat frame, const rclcpp::Time& stamp) {
         auto t_total = std::chrono::steady_clock::now();
 
         // 调用推理引擎
@@ -284,6 +298,22 @@ private:
         // 获取车辆框(原图坐标)用于绘制
         const auto& car_boxes = infer_engine_->getLastCarBoxes();
 
+        // ===== stage_dart 飞镖闸门：主状态取置信度最高的框 =====
+        const auto& darts = infer_engine_->getLastDarts();
+        int dart_state_cls = -1;
+        {
+            float best_dart_conf = 0.0f;
+            for (const auto& d : darts) {
+                if (d.conf > best_dart_conf) {
+                    best_dart_conf = d.conf;
+                    dart_state_cls = d.class_id;
+                }
+            }
+        }
+        stage_dart_ = (dart_state_cls >= 0 && dart_state_cls < (int)dart_labels_.size())
+                          ? dart_labels_[dart_state_cls] : "none";
+        dart_state_cls_.store(dart_state_cls);
+        
         // 原图绘制: 字号/线宽按分辨率缩放(1280 基准)
         float draw_scale = static_cast<float>(frame.cols) / 1280.0f;
         int box_thick = std::max(1, static_cast<int>(2 * draw_scale));
@@ -312,51 +342,18 @@ private:
                         std::max(1, static_cast<int>(draw_scale)));
         }
 
-        // ===== 帧间追踪器（对车辆框做追踪，每个 track 代表一辆车） =====
-        // 获取车辆底部中心点（原图坐标系）
-        const auto& car_bottoms = infer_engine_->getLastCarBottomPts();
+        // ===== 帧间追踪：图像域 Kalman 预测 + IoU 匈牙利匹配 → 稳定 track_id =====
+        // 场坐标与 EKF 在 radar 侧，这里只在图像域用运动模型辅助关联
+        std::vector<int> car_track_ids = obj_tracker_->update(car_boxes);
 
-        // 用车辆框做追踪
-        std::vector<cv::Rect> car_track_rects;
-        std::vector<std::string> car_track_labels;
-        std::vector<cv::Point2f> car_track_bottoms;
-        for (size_t i = 0; i < car_boxes.size(); ++i) {
-            car_track_rects.push_back(car_boxes[i]);
-            car_track_labels.push_back("car");
-            if (i < car_bottoms.size()) {
-                car_track_bottoms.emplace_back(car_bottoms[i].first, car_bottoms[i].second);
-            } else {
-                car_track_bottoms.emplace_back(
-                    (car_boxes[i].x + car_boxes[i].width / 2.0f),
-                    (car_boxes[i].y + car_boxes[i].height)
-                );
-            }
-        }
-
-        // 追踪器更新，得到带 track_id 的车辆轨迹
-        auto car_tracked = obj_tracker_->update(car_track_rects, car_track_labels, car_track_bottoms);
-
-        // 将车辆 track_id 回写到每个 armor
+        // 按 car_index 取该车 track_id（装甲板→车的归属只发生在 infer 的 ROI 枚举里）
         for (auto& ar : armors) {
-            int best_match = -1;
-            float best_iou = 0.0f;
-            cv::Point2f ar_center(ar.abs_rect.x + ar.abs_rect.width / 2.0f,
-                                  ar.abs_rect.y + ar.abs_rect.height / 2.0f);
-
-            for (const auto& tr : car_tracked) {
-                if (tr.last_rect.contains(ar_center)) {
-                    cv::Rect inter = tr.last_rect & ar.abs_rect;
-                    float iou_val = (float)inter.area() / (float)(tr.last_rect.area() + ar.abs_rect.area() - inter.area());
-                    if (iou_val > best_iou) {
-                        best_iou = iou_val;
-                        best_match = tr.track_id;
-                    }
-                }
-            }
-            ar.track_id = best_match;
+            ar.track_id = (ar.car_index >= 0 && ar.car_index < static_cast<int>(car_track_ids.size()))
+                              ? car_track_ids[ar.car_index]
+                              : -1;
         }
 
-        // T-DT方式：按 track_id 分组，每辆车只选置信度最高且数字非0非5的 armor
+        // T-DT方式：按 track_id 分组，每辆车按 Stage2 装甲检测置信度选代表装甲
         std::map<int, const InferArmor*> best_armor_per_car;
         for (const auto& ar : armors) {
             if (ar.label.size() < 2) continue;
@@ -367,13 +364,15 @@ private:
             }
             if (digit_idx < 0 || ar.track_id < 0) continue;
             auto it = best_armor_per_car.find(ar.track_id);
-            if (it == best_armor_per_car.end() || ar.conf > it->second->conf) {
+            if (it == best_armor_per_car.end() ||
+                ar.armor_conf > it->second->armor_conf) {
                 best_armor_per_car[ar.track_id] = &ar;
             }
         }
 
         // 颜色+数字判定：逐帧观察 → 时序多数投票，消除突变
         detect_result::msg::Robots robots_msg;
+        robots_msg.header.stamp = stamp;
         // 清理消失的 track 历史：连续 miss >= 5 帧才删除
         for (auto it = track_histories_.begin(); it != track_histories_.end(); ) {
             if (best_armor_per_car.find(it->first) == best_armor_per_car.end()) {
@@ -383,17 +382,33 @@ private:
                 else ++it;
             } else ++it;
         }
+        // 同帧同身份只保留一个位置（对齐 T-DT 一帧一身份）：
+        // 重复时优先保留 tracker 命中次数更多的轨迹，其次保留 armor_conf 更高者。
+        struct Candidate {
+            int tid;
+            const InferArmor* ar;
+            std::string label;
+            bool is_dead;
+        };
+        std::vector<Candidate> candidates;
+        candidates.reserve(best_armor_per_car.size());
+        std::map<std::string, size_t> best_index;
+
         for (auto& [tid, ar] : best_armor_per_car) {
             cv::Rect safe_rect = ar->abs_rect & cv::Rect(0, 0, frame.cols, frame.rows);
             if (safe_rect.width <= 0 || safe_rect.height <= 0) continue;
-            cv::Mat armor_roi = frame(safe_rect);
-            std::vector<cv::Mat> channels;
-            cv::split(armor_roi, channels);
-            cv::Mat blueMinusRed = channels[0] - channels[2];
-            cv::Mat redMinusBlue = channels[2] - channels[0];
-            double avgBMR = cv::mean(blueMinusRed)[0];
-            double avgRMB = cv::mean(redMinusBlue)[0];
-            char per_frame_color = (avgBMR > avgRMB) ? 'B' : 'R';
+            // 旧方案：BGR 通道均值差分定色（已停用，保留备查）
+            // cv::Mat armor_roi = frame(safe_rect);
+            // std::vector<cv::Mat> channels;
+            // cv::split(armor_roi, channels);
+            // cv::Mat blueMinusRed = channels[0] - channels[2];
+            // cv::Mat redMinusBlue = channels[2] - channels[0];
+            // double avgBMR = cv::mean(blueMinusRed)[0];
+            // double avgRMB = cv::mean(redMinusBlue)[0];
+            // char per_frame_color = (avgBMR > avgRMB) ? 'B' : 'R';
+
+            // 身份直接用模型输出：Stage2 颜色(D/R/B) + Stage3 数字
+            char per_frame_color = ar->label[0];
             std::string per_frame_digit = (ar->label.size() >= 2) ? ar->label.substr(1) : "";
 
             // 写入时序历史
@@ -403,13 +418,44 @@ private:
             // 用多数投票取稳定值
             char stable_color = hist.stableColor();
             std::string stable_digit = hist.stableDigit();
-            std::string final_label = stable_color + stable_digit;
+            // 最高置信装甲板本帧为 D → 死亡；有历史存活颜色则恢复 R/B，否则传 Dn
+            bool is_dead = (per_frame_color == 'D');
+            char out_color = stable_color;
+            if (is_dead && out_color == 0) out_color = 'D';  // 无历史颜色：传 Dn 给下游
+            std::string final_label = std::string(1, out_color) + stable_digit;
 
+            const size_t idx = candidates.size();
+            candidates.push_back(Candidate{tid, ar, final_label, is_dead});
+            auto hit = best_index.find(final_label);
+            if (hit == best_index.end()) {
+                best_index.emplace(final_label, idx);
+            } else {
+                const Candidate& old = candidates[hit->second];
+                const int new_hits = obj_tracker_->trackHits(tid);
+                const int old_hits = obj_tracker_->trackHits(old.tid);
+                bool better = false;
+                if (new_hits != old_hits) {
+                    better = new_hits > old_hits;
+                } else if (ar->armor_conf != old.ar->armor_conf) {
+                    better = ar->armor_conf > old.ar->armor_conf;
+                } else {
+                    better = tid < old.tid;
+                }
+                if (better) hit->second = idx;
+            }
+        }
+
+        for (size_t idx = 0; idx < candidates.size(); ++idx) {
+            const Candidate& cand = candidates[idx];
+            const auto hit = best_index.find(cand.label);
+            if (hit == best_index.end() || hit->second != idx) continue;
+            const InferArmor* ar = cand.ar;
             detect_result::msg::DetectResult dr;
             dr.xyxy_box = {ar->abs_rect.x, ar->abs_rect.y,
                            ar->abs_rect.x + ar->abs_rect.width,
                            ar->abs_rect.y + ar->abs_rect.height};
-            dr.label = final_label;
+            dr.label = cand.label;
+            dr.is_dead = cand.is_dead;
             dr.field_x = ar->field_x;
             dr.field_y = ar->field_y;
             robots_msg.detect_results.push_back(dr);
@@ -422,6 +468,7 @@ private:
         task.frame = frame.clone();
         task.armors = armors;
         task.coords = coords;
+        task.darts = darts;
         {
             std::lock_guard<std::mutex> lock(display_mutex_);
             if (display_queue_.size() < 3) {
@@ -440,8 +487,44 @@ private:
         armor_pre_time_  += infer_engine_->getLastArmorPreprocessTime();
         armor_post_time_ += infer_engine_->getLastArmorPostprocessTime();
         digit_time_ += infer_engine_->getLastDigitTotalTime();
+        dart_time_ += infer_engine_->getLastDartTotalTime();
         frame_time_ += total_ms;
         frame_count_++;
+    }
+
+    // ---------- stage_dart 绘制（在显示线程调用） ----------
+    static cv::Scalar dartStateColor(int cls) {
+        switch (cls) {
+            case 0:  return cv::Scalar(0, 0, 255);      // gate_closed  → 红
+            case 1:  return cv::Scalar(0, 165, 255);    // gate_partial → 橙
+            case 2:  return cv::Scalar(0, 255, 0);      // gate_open    → 绿
+            default: return cv::Scalar(255, 255, 0);    // 未知/其它    → 青
+        }
+    }
+
+    // 在原图上画闸门框 + 状态标签（风格与装甲板框一致：只画框和标签，不额外加居中文字）
+    static void drawDartOverlay(cv::Mat& img, const std::vector<InferDart>& darts) {
+        if (img.empty()) return;
+        const float s = static_cast<float>(img.cols) / 1280.0f;
+        const int thick = std::max(1, static_cast<int>(2 * s));
+        const double font = 0.5 * s;
+
+        for (const auto& d : darts) {
+            const cv::Scalar color = dartStateColor(d.class_id);
+            cv::rectangle(img, d.abs_rect, color, thick);
+
+            const std::string text = cv::format("%s %.2f", d.label.c_str(), d.conf);
+            int base = 0;
+            const cv::Size ts = cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, font, thick, &base);
+            // 右边越界就往左收，贴顶就改画到框内
+            const int tx = std::clamp(d.abs_rect.x, 0, std::max(0, img.cols - ts.width - 2));
+            int ty = d.abs_rect.y - static_cast<int>(6 * s);
+            if (ty < ts.height + 2) ty = d.abs_rect.y + ts.height + static_cast<int>(6 * s);
+            ty = std::clamp(ty, ts.height + 2, std::max(ts.height + 2, img.rows - 2));
+            const cv::Point org(tx, ty);
+            cv::putText(img, text, org, cv::FONT_HERSHEY_SIMPLEX, font, cv::Scalar(0, 0, 0), thick + 2);
+            cv::putText(img, text, org, cv::FONT_HERSHEY_SIMPLEX, font, color, thick);
+        }
     }
 
     // ---------- 显示线程 ----------
@@ -453,6 +536,9 @@ private:
             DisplayTask task = std::move(display_queue_.front());
             display_queue_.pop_front();
             lock.unlock();
+
+            // stage_dart：在显示线程绘制，绘制发生在 resize/发布之前 → Web UI(detect_view) 同步可见
+            drawDartOverlay(task.frame, task.darts);
 
             cv::Mat disp;
             double scale = std::min(1280.0 / task.frame.cols, 720.0 / task.frame.rows);
@@ -498,7 +584,12 @@ private:
         double avg_armor_pre  = armor_pre_time_  / frame_count_;
         double avg_armor_post = armor_post_time_ / frame_count_;
         double avg_digit = digit_time_ / frame_count_;
+        double avg_dart  = dart_time_ / frame_count_;
         double avg_frame = frame_time_ / frame_count_;
+
+        const int dart_cls = dart_state_cls_.load();
+        const char* dart_state = (dart_cls >= 0 && dart_cls < (int)dart_labels_.size())
+                                    ? dart_labels_[dart_cls].c_str() : "none";
 
         RCLCPP_INFO(get_logger(),
             "===== 过去5秒性能统计 (帧数: %d, FPS: %.1f) =====", frame_count_, frame_count_/5.0);
@@ -510,6 +601,8 @@ private:
             avg_armor_pre, avg_armor_post);
         RCLCPP_INFO(get_logger(),
             "  [Stage3 数字]  总耗时:%5.1fms", avg_digit);
+        RCLCPP_INFO(get_logger(),
+            "  [StageD 闸门]  预处理+推理+后处理:%5.1fms | 当前状态:%s", avg_dart, dart_state);
         RCLCPP_INFO(get_logger(),
             "  [总循环]       %.1fms", avg_frame);
 
@@ -524,6 +617,7 @@ private:
         robots_msg_count_ = 0;
         car_pre_time_ = car_inf_time_ = car_post_time_ = 0.0;
         armor_pre_time_ = armor_post_time_ = digit_time_ = 0.0;
+        dart_time_ = 0.0;
         frame_time_ = 0.0;
         hik_read_time_ = 0.0;
         hik_read_count_ = 0;
@@ -533,7 +627,10 @@ private:
     std::string my_color_, camera_mode_;
     float conf_car_, conf_armor_;
     std::vector<std::string> labels_;
-
+    float conf_dart_;
+    std::vector<std::string> dart_labels_;
+    std::string stage_dart_;              // 处理线程内：本帧闸门状态标签
+    std::atomic<int> dart_state_cls_{-1};  // 统计线程上报：本帧闸门状态类别（-1 = 无检测）
     std::unique_ptr<InferEngine> infer_engine_;
     std::unique_ptr<ObjectTracker> obj_tracker_;
     std::shared_ptr<HomographyTransformer> homography_;
@@ -544,10 +641,12 @@ private:
         std::deque<char> colors;
         std::deque<std::string> digits;
         int missed = 0;  // 连续未出现帧数，>=5 才清理
-        static constexpr size_t MAX_HISTORY = 7;
+        char last_alive_color = 0;  // 最近一次 R/B；D 帧不覆盖，用于恢复颜色
+        static constexpr size_t MAX_HISTORY = 3;  // 3 帧投票
         void add(char c, const std::string& d) {
             colors.push_back(c);
             digits.push_back(d);
+            if (c == 'R' || c == 'B') last_alive_color = c;
             if (colors.size() > MAX_HISTORY) { colors.pop_front(); digits.pop_front(); }
             missed = 0;
         }
@@ -555,7 +654,9 @@ private:
         char stableColor() const {
             int r = 0, b = 0;
             for (char c : colors) { if (c == 'R') r++; else if (c == 'B') b++; }
-            return (r > b) ? 'R' : 'B';
+            if (r > b) return 'R';
+            if (b > r) return 'B';
+            return last_alive_color;  // 平票或窗口内全 D：回退到最近存活颜色（可能为 0）
         }
         std::string stableDigit() const {
             std::map<std::string, int> cnt;
@@ -581,7 +682,7 @@ private:
     bool stop_decode_ = false;
 
     // 处理队列
-    std::deque<cv::Mat> process_queue_;
+    std::deque<FrameItem> process_queue_;
     std::mutex process_mutex_;
     std::condition_variable process_cv_;
     std::thread process_thread_;
@@ -607,6 +708,7 @@ private:
     int robots_msg_count_ = 0;
     double car_pre_time_ = 0.0, car_inf_time_ = 0.0, car_post_time_ = 0.0;
     double armor_pre_time_ = 0.0, armor_post_time_ = 0.0, digit_time_ = 0.0;
+    double dart_time_ = 0.0;
     double frame_time_ = 0.0;
     double hik_read_time_ = 0.0;
     int hik_read_count_ = 0;
