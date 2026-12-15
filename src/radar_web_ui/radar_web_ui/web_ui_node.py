@@ -554,6 +554,10 @@ class RadarWebUiNode(Node):
     def _setup_subscriptions(self) -> None:
         qos_loc = self._qos(10)
         qos_sensor = self._qos(5)
+        # 点云是显示用的大消息，跟随发布端的 best effort，避免 mismatch 收不到
+        qos_pcd = QoSProfile(depth=5)
+        qos_pcd.reliability = ReliabilityPolicy.BEST_EFFORT
+        qos_pcd.durability = DurabilityPolicy.VOLATILE
         qos_img = self._qos(2)
 
         self.sub_location = self.create_subscription(
@@ -571,9 +575,9 @@ class RadarWebUiNode(Node):
         self.sub_detect_view = self.create_subscription(
             Image, "detect_view", lambda msg: self._image_cb(msg, "detect_view"), qos_img)
         self.sub_target_pcd = self.create_subscription(
-            PointCloud2, "target_pointcloud", lambda msg: self._pcd_cb(msg, "target_pointcloud"), qos_loc)
+            PointCloud2, "target_pointcloud", lambda msg: self._pcd_cb(msg, "target_pointcloud"), qos_pcd)
         self.sub_other_pcd = self.create_subscription(
-            PointCloud2, "livox/lidar_other", lambda msg: self._pcd_cb(msg, "livox/lidar_other"), qos_loc)
+            PointCloud2, "livox/lidar_other", lambda msg: self._pcd_cb(msg, "livox/lidar_other"), qos_pcd)
         self.sub_wave = self.create_subscription(
             String, "wave_analysis", self._wave_ros_cb, qos_loc)
         # 兼容未来解析波节点使用 best_effort QoS 发布的情况
