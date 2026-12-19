@@ -76,7 +76,7 @@ public:
 
         // 透视变换
         std::string calib_json = "configs/perspective_calib.json";
-        std::string mask_img_path = "data/maps/competition_2026/pfa_map_mask_2025.jpg";
+        std::string mask_img_path = "source/maps/competition_2026/pfa_map_mask_2025.jpg";
         homography_ = std::make_shared<HomographyTransformer>(calib_json, mask_img_path);
     obj_tracker_ = std::make_unique<ObjectTracker>(0.3f, 30, 3);
 

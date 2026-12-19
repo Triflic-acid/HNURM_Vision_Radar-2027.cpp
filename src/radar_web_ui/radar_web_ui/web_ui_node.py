@@ -553,12 +553,19 @@ class RadarWebUiNode(Node):
 
     def _setup_subscriptions(self) -> None:
         qos_loc = self._qos(10)
-        qos_sensor = self._qos(5)
+        # detect publishes detect_result/detect_view with rmw_qos_profile_sensor_data.
+        # Keep the Web UI subscriptions best-effort to stay QoS-compatible.
+        qos_sensor = QoSProfile(depth=5)
+        qos_sensor.reliability = ReliabilityPolicy.BEST_EFFORT
+        qos_sensor.durability = DurabilityPolicy.VOLATILE
         # 点云是显示用的大消息，跟随发布端的 best effort，避免 mismatch 收不到
         qos_pcd = QoSProfile(depth=5)
         qos_pcd.reliability = ReliabilityPolicy.BEST_EFFORT
         qos_pcd.durability = DurabilityPolicy.VOLATILE
         qos_img = self._qos(2)
+        qos_detect_view = QoSProfile(depth=2)
+        qos_detect_view.reliability = ReliabilityPolicy.BEST_EFFORT
+        qos_detect_view.durability = DurabilityPolicy.VOLATILE
 
         self.sub_location = self.create_subscription(
             Locations, "location", lambda msg: self._location_cb(msg, "location"), qos_loc)
@@ -573,7 +580,7 @@ class RadarWebUiNode(Node):
         self.sub_map_view = self.create_subscription(
             Image, "map_view", lambda msg: self._image_cb(msg, "map_view"), qos_img)
         self.sub_detect_view = self.create_subscription(
-            Image, "detect_view", lambda msg: self._image_cb(msg, "detect_view"), qos_img)
+            Image, "detect_view", lambda msg: self._image_cb(msg, "detect_view"), qos_detect_view)
         self.sub_target_pcd = self.create_subscription(
             PointCloud2, "target_pointcloud", lambda msg: self._pcd_cb(msg, "target_pointcloud"), qos_pcd)
         self.sub_other_pcd = self.create_subscription(

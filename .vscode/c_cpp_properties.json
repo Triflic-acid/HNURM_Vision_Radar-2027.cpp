@@ -4,13 +4,15 @@
             "name": "Linux",
             "includePath": [
                 "${workspaceFolder}/**",
-                "/opt/ros/humble/include/**",          
+                "/opt/ros/humble/include/**",
                 "/usr/include/opencv4",
                 "/usr/include/eigen3",
                 "/usr/include/yaml-cpp",
-                "${workspaceFolder}/install/**/include" ,
+                "${workspaceFolder}/install/**/include",
                 "/opt/ros/humble/include/cv_bridge",
-                "/usr/include/pcl-1.12" 
+                "/usr/include/pcl-1.12",
+                "/opt/TensorRT-10.13.2.6/include",
+                "${workspaceFolder}/src/hnurm_radar/include/hnurm_radar"
             ],
             "defines": [],
             "compilerPath": "/usr/bin/g++",

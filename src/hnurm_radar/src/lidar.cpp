@@ -364,7 +364,7 @@ class DynamicCloudNode : public rclcpp::Node {
         }
         accumulate_time_     = 3;
         background_threshold_ = lidar_cfg["background_threshold"].as<double>(0.20);
-        std::string map_path = "/home/syh/rm_lidar_2027/HNURM-radar-2026/data/pointclouds/background/RM2025.pcd";
+        std::string map_path = lidar_cfg["background_map_path"].as<std::string>();        
         loadMap(map_path, 0.1f);
         RCLCPP_INFO(this->get_logger(), "Static map loaded: %zu points", map_cloud_->size());
 

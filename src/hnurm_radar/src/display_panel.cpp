@@ -31,7 +31,7 @@ public:
         if (std_map_rel[0] == '/') {
             map_path = std_map_rel;
         } else {
-            auto root = std::string(std::getenv("HOME")) + "/rm_lidar_2027/RM_radar_Cpp_2027";
+            std::string root = "/home/mm/HNURM_Vision_Radar_2027/HNURM_Vision_Radar-2027.cpp";
             map_path = root + "/" + std_map_rel;
         }
 

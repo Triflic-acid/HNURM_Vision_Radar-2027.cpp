@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)  # 需要 3.18 以支持 CUDA 作为语言
-project(hnurm_radar LANGUAGES CXX CUDA)  # 启用 CUDA 语言
+project(hnurm_radar LANGUAGES C CXX CUDA)  # 启用 CUDA 语言
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
